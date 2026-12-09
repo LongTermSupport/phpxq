@@ -91,9 +91,6 @@ handlers:
     merge_to_main_approval:
       enabled: true
       priority: 20
-    upgrade_approval_guard:
-      enabled: true
-      priority: 20
     lock_file_edit_blocker:
       enabled: true
       priority: 19
@@ -334,12 +331,9 @@ handlers:
       options:
         mode: warn
         auto_fetch: true
-    branch_count_advisor:
+    branch_sweep:
       enabled: true
       priority: 56
-      options:
-        max_open_branches: 3
-        behind_main_threshold: 50
     reference_repo_sweep:
       enabled: true
       priority: 71
@@ -578,6 +572,11 @@ pseudo_events:
         enabled: true
       hedging_language:
         enabled: true
+branches:
+  wip:
+    cap: 3
+  sweep:
+    behind_threshold: 50
 plan_workflow:
   enabled: true
   directory: CLAUDE/Plan
