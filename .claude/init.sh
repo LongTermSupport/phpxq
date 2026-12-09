@@ -40,6 +40,13 @@ _HOOKS_DAEMON_UNPROVISIONED_MODE="warn"
 _HOOKS_DAEMON_UNPROVISIONED_MODE_NOTE=""
 _HOOKS_DAEMON_STATUS_DOWN_TEXT=""
 
+# The status-line texts for the other daemon-down states ensure_daemon can name
+# (Plan 00488, GitHub #72). Each is one short line for a status bar; the
+# canonical list is CLAUDE/Architecture/StatusLine.md.
+_HOOKS_DAEMON_STATUS_TEXT_VENV_BUILDING="⏳ HOOKS DAEMON VENV BUILDING - wait, no action needed"
+_HOOKS_DAEMON_STATUS_TEXT_VENV_MISSING="⚠️ HOOKS DAEMON VENV MISSING - see the session notice"
+_HOOKS_DAEMON_STATUS_TEXT_VERSION_MISMATCH="⚠️ HOOKS DAEMON VERSION MISMATCH - upgrade needed"
+
 # Set by ensure_daemon when the installed clone and the project's TRACKED
 # deployed assets name different daemon versions (Plan 00386, GitHub issue #38).
 # The two version globals are only meaningful while the flag is true.
@@ -74,6 +81,17 @@ _HOOKS_DAEMON_REPO_UNCONFIGURED=false
 _HOOKS_DAEMON_VENV_MISSING=false
 _HOOKS_DAEMON_VENV_MISSING_VERSION=""
 
+# Set by _detect_unsupported_python while an answer is being built: the version
+# of the system python3 when it is OLDER than the daemon's minimum, else empty.
+# It turns the "not installed" / "venv missing" advice (install the daemon),
+# which cannot succeed on such a Python, into one that names the versions and
+# says to upgrade Python. _HOOKS_DAEMON_MIN_PYTHON_FALLBACK is used only when the
+# clone's pyproject.toml (the source of truth, `requires-python`) is unreadable;
+# tests/integration/test_init_sh_unsupported_python.py pins the two together.
+_HOOKS_DAEMON_UNSUPPORTED_PYTHON=""
+_HOOKS_DAEMON_MIN_PYTHON=""
+_HOOKS_DAEMON_MIN_PYTHON_FALLBACK="3.11"
+
 # Set by start_daemon when this hook's start deadline came while the daemon
 # it launched was still starting (Plan 00466 review 8, R8-1): nothing is
 # wrong, and the call is denied with a "retry" rather than a diagnosis.
@@ -99,6 +117,15 @@ _HOOKS_DAEMON_BOOTSTRAP_ELAPSED=""
 # a daemon this hook starts never inherits it. Setting it only ever denies.
 _HOOKS_DAEMON_RELAY_FAILED="${HOOKS_DAEMON_RELAY_FAILED:-}"
 unset HOOKS_DAEMON_RELAY_FAILED
+
+# Set by the generated relay guard (forwarder_generator.RELAY_UNUSED_ENV; Plan
+# 00529) to the relay binary path when the relay socket was live but the
+# binary was missing or could not run, so this call took the bash path.
+# send_request_stdin carries it to the daemon as the envelope's relay_unused
+# field, and the daemon adds a warning line. It never changes a verdict.
+# Captured and unset at once, so a daemon this hook starts never inherits it.
+_HOOKS_DAEMON_RELAY_UNUSED="${HOOKS_DAEMON_RELAY_UNUSED:-}"
+unset HOOKS_DAEMON_RELAY_UNUSED
 
 #
 # The daemon-recovery carve-out (Plan 00466 N24 review 3 MA4, N67), shared
@@ -135,13 +162,56 @@ unset HOOKS_DAEMON_RELAY_FAILED
 # block: it is a single-quoted shell string.
 _hooks_daemon_recovery_py() {
     printf -v "$1" '%s' '
+import fnmatch
+import json
 import os
 import shlex
+import sys
+import time
 
 _INSTALL_LAUNCHER = "bin/hooks-daemon"
 _RECOVERY_BINARIES = (".claude/hooks-daemon/bin/hooks-daemon", _INSTALL_LAUNCHER)
-_RECOVERY_SUBCOMMANDS = ("restart", "status", "logs", "stop", "start", "repair")
+_RECOVERY_SUBCOMMANDS = ("restart", "status", "logs", "stop", "start", "repair", "diagnose")
 _RECOVERY_PADDING = " \t"
+
+# Plan 00555 Task 2.5 (b): the read-only diagnostics permitted while the daemon
+# was never reached. _PROTECTED_DEFAULTS is the daemon constant
+# DEFAULT_PROTECTED_PATTERNS, which this stdlib-only code cannot import;
+# test_init_sh_daemon_down_read_only.py pins the two equal. The globs are
+# assembled from parts so this file does not itself name a protected path.
+_PROTECTED_DEFAULTS = (
+    "*." + "secret*",
+    ".vault-" + "pass*",
+    "*.vault-" + "password",
+    "*vault_" + "pass*",
+    "id_" + "rsa",
+    "id_" + "ed25519",
+)
+# Protected whatever the snapshot says: the quarantined artefact that
+# quarantine_artefact_read_guard keeps out of the coordinator (its seed glob).
+_ALWAYS_PROTECTED = ("*-opus-security-DETAIL*",)
+# Written by the healthy daemon at start: the project-configured globs, one per line.
+_SNAPSHOT_NAME = ".protected-paths.snapshot"
+# Any of these anywhere in a Bash command voids the read-only judgement: pipes,
+# chaining, substitution, redirection, globbing, tilde, quoting, comments,
+# backslash and newlines.
+_SHELL_META = frozenset("|;&$`><(){}*?[~#" + chr(39) + chr(34) + chr(92) + chr(10) + chr(13))
+_LS_LETTERS = frozenset("lAahtr1d")
+_GIT_LOG_FLAGS = frozenset(
+    ["--oneline", "--stat", "--no-pager", "--all", "--decorate", "--graph"]
+)
+_GIT_LOG_PREFIXES = ("--format=", "--pretty=", "--since=", "--until=", "--author=", "--grep=")
+_REVISION_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./^@-"
+)
+
+# Plan 00555 Task 2.6 (a): consecutive daemon-down stop blocks per session before
+# the stop is allowed. A constant, not a setting: a configurable bound invites 1.
+_STOP_BOUND = 3
+_TRANSCRIPT_TAIL_BYTES = 262144
+_STOP_EXPLANATION = "stopping because:"
+_AWAITING_SENTINEL = "[awaiting-human]"
+_STOP_EVENTS = ("Stop", "SubagentStop")
 
 
 def _is_absolute(path):
@@ -244,6 +314,519 @@ def _is_daemon_recovery_command(hi, project_path, daemon_root):
     return False
 
 
+def _roots(project_path, daemon_root):
+    """The project root and the daemon root, as written and resolved."""
+    roots = []
+    for base in (project_path, daemon_root):
+        if _is_absolute(base):
+            for candidate in (os.path.normpath(base), os.path.realpath(base)):
+                if candidate not in roots:
+                    roots.append(candidate)
+    return roots
+
+
+def _relative_to(path, root):
+    """path relative to root, or None when it is not inside it."""
+    if path == root:
+        return ""
+    prefix = root.rstrip("/") + "/"
+    if path.startswith(prefix):
+        return path[len(prefix):]
+    return None
+
+
+def _snapshot_globs(daemon_root):
+    """The project-configured protected globs the healthy daemon last wrote, or
+    None when there is no readable snapshot (which locks .claude/ down)."""
+    if not _is_absolute(daemon_root):
+        return None
+    try:
+        with open(os.path.join(daemon_root, "untracked", _SNAPSHOT_NAME)) as handle:
+            return [line.strip() for line in handle.read().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return None
+
+
+_CONFIG_NAMES = ("hooks-daemon.yaml", "hooks-daemon.yml")
+
+
+def _stale_config(project_path, daemon_root):
+    """Plan 00555 Task 2.8 S1: the project config file edited after the snapshot
+    was written, or None. The daemon rewrites the snapshot only when it starts,
+    so a config edited since then may carry globs the snapshot does not. Stale
+    means a config file is strictly newer than the snapshot, or a stat fails;
+    no config file at all is not stale."""
+    if not (_is_absolute(project_path) and _is_absolute(daemon_root)):
+        return None
+    snapshot = os.path.join(daemon_root, "untracked", _SNAPSHOT_NAME)
+    for name in _CONFIG_NAMES:
+        config = os.path.join(project_path, ".claude", name)
+        if not os.path.lexists(config):
+            continue
+        try:
+            if os.stat(config).st_mtime > os.stat(snapshot).st_mtime:
+                return config
+        except OSError:
+            return config
+    return None
+
+
+def _glob_tokens(pattern):
+    """The glob dialect of the daemon (utils/path_exclusion.py) as a token list."""
+    anchored = pattern.startswith("/")
+    body = pattern[1:] if anchored else pattern
+    tokens = [] if anchored else [("PREFIX", "")]
+    literal = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char in "*?":
+            if literal:
+                tokens.append(("LIT", "".join(literal)))
+                literal = []
+            if char == "?":
+                tokens.append(("QMARK", ""))
+            elif body.startswith("**", index):
+                index += 1
+                if body.startswith("/", index + 1):
+                    index += 1
+                    tokens.append(("SEGSTAR", ""))
+                else:
+                    tokens.append(("ANYALL", ""))
+            else:
+                tokens.append(("STAR", ""))
+        else:
+            literal.append(char)
+        index += 1
+    if literal:
+        tokens.append(("LIT", "".join(literal)))
+    return tokens
+
+
+def _glob_fullmatch(pattern, text):
+    """True when the whole of text matches pattern in the glob dialect of the daemon:
+    * and ? stay inside one segment, **/ spans whole segments, a trailing **
+    spans anything, a leading / anchors, otherwise any leading directories."""
+    size = len(text)
+    reach = {0}
+    for kind, literal in _glob_tokens(pattern):
+        found = set()
+        if kind == "PREFIX":
+            found = {0} | {at + 1 for at in range(size) if text[at] == "/"}
+        elif kind == "LIT":
+            found = {at + len(literal) for at in reach if text.startswith(literal, at)}
+        elif kind == "QMARK":
+            found = {at + 1 for at in reach if at < size and text[at] != "/"}
+        elif kind == "STAR":
+            for at in reach:
+                end = at
+                found.add(end)
+                while end < size and text[end] != "/":
+                    end += 1
+                    found.add(end)
+        elif kind == "SEGSTAR":
+            found = set(reach)
+            pending = list(reach)
+            while pending:
+                at = pending.pop()
+                slash = text.find("/", at)
+                if slash > at and slash + 1 not in found:
+                    found.add(slash + 1)
+                    pending.append(slash + 1)
+        else:
+            found = set(range(min(reach), size + 1)) if reach else set()
+        reach = found
+        if not reach:
+            return False
+    return size in reach
+
+
+def _glob_candidates(path, project_path):
+    """The forms of path the daemon matches a glob against: relative to the
+    project root when inside it, and the absolute path without its leading /."""
+    forms = [path.lstrip("/")]
+    if _is_absolute(project_path):
+        for root in {os.path.normpath(project_path), os.path.realpath(project_path)}:
+            rel = _relative_to(path, root)
+            if rel:
+                forms.append(rel)
+    return forms
+
+
+def _matches_glob(glob, path, project_path):
+    base = os.path.basename(path)
+    if fnmatch.fnmatchcase(base, glob) or fnmatch.fnmatchcase(path, glob):
+        return True
+    return any(_glob_fullmatch(glob, form) for form in _glob_candidates(path, project_path))
+
+
+def _is_protected(path, project_path, daemon_root):
+    """True when path names something a daemon-down read must never show."""
+    norm = os.path.normpath(path)
+    base = os.path.basename(norm)
+    snapshot = _snapshot_globs(daemon_root)
+    # The union: a stale snapshot keeps its globs AND locks .claude/ down.
+    lockdown = snapshot is None or _stale_config(project_path, daemon_root) is not None
+    for glob in _PROTECTED_DEFAULTS + _ALWAYS_PROTECTED + tuple(snapshot or ()):
+        if _matches_glob(glob, norm, project_path):
+            return True
+    if base.endswith(".sock"):
+        return True
+    for root in _roots(project_path, daemon_root):
+        rel = _relative_to(norm, root)
+        if rel is None:
+            continue
+        parts = rel.split("/")
+        if rel == ".claude/hooks-daemon.env":
+            return True
+        if rel.startswith(".claude/hooks-daemon/") and not rel.startswith(
+            ".claude/hooks-daemon/bin/"
+        ):
+            return True
+        if len(parts) > 1 and parts[0] == "untracked" and parts[1].startswith("events"):
+            return True
+        # Known-sensitive daemon runtime output: raw hook payloads, the verdict
+        # log, the stop-event log (utils/private_io.py) and the legacy hook error
+        # log (hook input redacted only by the secret word list, plus a traceback).
+        if len(parts) > 1 and parts[0] == "untracked":
+            if (
+                parts[1] == "payload-capture"
+                or parts[1].startswith("stop-events")
+                or parts[1].startswith("hook-errors.log")
+            ):
+                return True
+            if parts[1] == "logs" and len(parts) > 2 and parts[2] == "hooks":
+                return True
+        if lockdown and parts[0] == ".claude" and len(parts) > 1:
+            settings = len(parts) == 2 and fnmatch.fnmatchcase(parts[1], "settings*.json")
+            if rel != ".claude/hooks-daemon.yaml" and not settings:
+                return True
+    return False
+
+
+def _path_allowed(raw, cwd, project_path, daemon_root, allow_dir):
+    """True when raw names a regular file (or, with allow_dir, a directory)
+    inside the project or daemon root that is not protected. Judged on the
+    lexical spelling and on the resolved path, so a symlink or .. cannot launder it."""
+    try:
+        if not raw or "\0" in raw:
+            return False
+        absolute = os.path.normpath(os.path.join(cwd, raw))
+        if _is_protected(absolute, project_path, daemon_root):
+            return False
+        # The shell resolves a symlink before it applies a following .., so
+        # resolve the joined spelling, not the lexically normalised one.
+        real = os.path.realpath(os.path.join(cwd, raw))
+        if _is_protected(real, project_path, daemon_root):
+            return False
+        roots = _roots(project_path, daemon_root)
+        if not any(_relative_to(real, root) is not None for root in roots):
+            return False
+        # path.resolve in Node applies .. textually, so the lexical form must
+        # stay inside a root too: both the real and the lexical path pass.
+        if not any(_relative_to(absolute, root) is not None for root in roots):
+            return False
+        if os.path.isfile(real):
+            return True
+        return allow_dir and os.path.isdir(real)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_int(text):
+    return text != "" and all(char in "0123456789" for char in text)
+
+
+def _git_read_only(args, cwd, project_path, daemon_root):
+    """git log with a fixed option set; nothing that prints content. status is not
+    here: it refreshes .git/index and may run a configured core.fsmonitor program."""
+    if not args or args[0] != "log":
+        return False
+    if not _path_allowed(".", cwd, project_path, daemon_root, True):
+        return False
+    flags = _GIT_LOG_FLAGS
+    prefixes = _GIT_LOG_PREFIXES
+    rest = args[1:]
+    index = 0
+    pathspecs = False
+    while index < len(rest):
+        token = rest[index]
+        index += 1
+        if pathspecs:
+            joined = os.path.join(cwd, token)
+            if token.startswith("-") or any(
+                _is_protected(form, project_path, daemon_root)
+                for form in (os.path.normpath(joined), os.path.realpath(joined))
+            ):
+                return False
+            continue
+        if token == "--":
+            pathspecs = True
+        elif token in flags or token.startswith(prefixes):
+            continue
+        elif token == "-n":
+            if index >= len(rest) or not _is_int(rest[index]):
+                return False
+            index += 1
+        elif token.startswith("-") and _is_int(token[1:]):
+            continue
+        elif not token.startswith("-") and all(char in _REVISION_CHARS for char in token):
+            continue
+        else:
+            return False
+    return True
+
+
+def _bash_read_only(command, cwd, project_path, daemon_root):
+    stripped = command.strip(_RECOVERY_PADDING)
+    if not stripped or not stripped.isprintable():
+        return False
+    if any(char in _SHELL_META for char in stripped):
+        return False
+    tokens = stripped.split()
+    head, args = tokens[0], tokens[1:]
+    if head == "ls":
+        paths = []
+        for arg in args:
+            if arg.startswith("-"):
+                if len(arg) < 2 or not set(arg[1:]) <= _LS_LETTERS:
+                    return False
+            else:
+                paths.append(arg)
+        return all(
+            _path_allowed(path, cwd, project_path, daemon_root, True) for path in (paths or ["."])
+        )
+    if head == "cat":
+        if not args or any(arg.startswith("-") for arg in args):
+            return False
+        return all(_path_allowed(arg, cwd, project_path, daemon_root, False) for arg in args)
+    if head in ("head", "tail"):
+        if len(args) != 3 or args[0] != "-n" or not _is_int(args[1]) or args[2].startswith("-"):
+            return False
+        return _path_allowed(args[2], cwd, project_path, daemon_root, False)
+    if head == "git":
+        return _git_read_only(args, cwd, project_path, daemon_root)
+    return False
+
+
+def _is_daemon_down_permitted(hi, project_path, daemon_root):
+    """Plan 00555 Task 2.5 (b): what a PreToolUse call may do while the daemon
+    was never reached -- a recovery command, a Read of a regular project file,
+    or one of the exact read-only Bash shapes. Anything else, and any error
+    while judging, is denied."""
+    if _is_daemon_recovery_command(hi, project_path, daemon_root):
+        return True
+    if not isinstance(hi, dict):
+        return False
+    tool_input = hi.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return False
+    cwd = hi.get("cwd")
+    if not _is_absolute(cwd):
+        cwd = project_path
+    if not _is_absolute(cwd):
+        return False
+    try:
+        if hi.get("tool_name") == "Read":
+            path = tool_input.get("file_path")
+            return _is_absolute(path) and _path_allowed(
+                path, cwd, project_path, daemon_root, False
+            )
+        if hi.get("tool_name") == "Bash":
+            command = tool_input.get("command")
+            return isinstance(command, str) and _bash_read_only(
+                command, cwd, project_path, daemon_root
+            )
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _fix_line(project_path, daemon_root):
+    restart = _recovery_command(project_path, daemon_root, "restart")
+    if restart is None:
+        return "A human must run the daemon launcher with restart, repair or diagnose."
+    return "Run exactly " + restart + " (then repair or diagnose if it cannot start)."
+
+
+def _safe_id(hi, key):
+    value = hi.get(key) if isinstance(hi, dict) else None
+    if not isinstance(value, str):
+        return "unknown"
+    cleaned = "".join(
+        char if ord(char) < 128 and (char.isalnum() or char in "-_") else "_"
+        for char in value[:100]
+    )
+    return cleaned or "unknown"
+
+
+def _safe_session(hi):
+    return _safe_id(hi, "session_id")
+
+
+def _stop_counter_path(daemon_root, session, event, agent=None):
+    """The counter of one session and event; a SubagentStop that names its agent
+    gets a count of its own, so each sub-agent is bounded separately."""
+    name = ".daemon-down-stops." + session + "." + event
+    if agent is not None:
+        name += "." + agent
+    return os.path.join(daemon_root, "untracked", name)
+
+
+def _text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
+def _last_assistant_text(path):
+    """The text of the last assistant message in the last 256 KiB of the
+    transcript JSONL. A line that does not parse ends the walk: no declaration."""
+    with open(path, "rb") as handle:
+        handle.seek(0, 2)
+        start = max(0, handle.tell() - _TRANSCRIPT_TAIL_BYTES)
+        handle.seek(start)
+        data = handle.read()
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]
+    for raw in reversed(lines):
+        if not raw.strip():
+            continue
+        try:
+            entry = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return ""
+        if not isinstance(entry, dict):
+            return ""
+        message = entry.get("message")
+        holder = message if isinstance(message, dict) else entry
+        if holder.get("role") == "assistant" or entry.get("type") == "assistant":
+            return _text_of(holder.get("content"))
+    return ""
+
+
+def _declares_awaiting_human(text):
+    """The same declaration auto_continue_stop._AWAITING_HUMAN_DECLARATION finds:
+    the stop prefix, optional whitespace, the sentinel; case-insensitive."""
+    low = text.lower()
+    start = 0
+    while True:
+        at = low.find(_STOP_EXPLANATION, start)
+        if at < 0:
+            return False
+        cursor = at + len(_STOP_EXPLANATION)
+        while cursor < len(low) and low[cursor].isspace():
+            cursor += 1
+        if low.startswith(_AWAITING_SENTINEL, cursor):
+            return True
+        start = at + 1
+
+
+def _stop_bound(hi, event, reason_class, project_path, daemon_root):
+    """_stop_bound_counted, failing closed: any unexpected error keeps blocking."""
+    try:
+        return _stop_bound_counted(hi, event, reason_class, project_path, daemon_root)
+    except Exception as exc:
+        print(
+            "HOOKS DAEMON: stop bound failed, so this stop stays blocked: "
+            + type(exc).__name__ + ": " + str(exc)[:200],
+            file=sys.stderr,
+        )
+        return None
+
+
+def _stop_bound_counted(hi, event, reason_class, project_path, daemon_root):
+    """Plan 00555 Task 2.6 (a): the systemMessage that lets a daemon-down Stop
+    through, or None to keep blocking. Counts consecutive blocks per session and
+    event under <daemon root>/untracked; honours an awaiting-human declaration in
+    the last assistant message at any count. A count that cannot be written keeps
+    the block and says why on stderr."""
+    if event not in _STOP_EVENTS or not _is_absolute(daemon_root):
+        return None
+    fix = _fix_line(project_path, daemon_root)
+    transcript = None
+    agent = None
+    if isinstance(hi, dict):
+        transcript = hi.get("transcript_path")
+        if event == "SubagentStop" and isinstance(hi.get("agent_id"), str):
+            agent = _safe_id(hi, "agent_id")
+        agent_transcript = hi.get("agent_transcript_path")
+        if event == "SubagentStop" and isinstance(agent_transcript, str) and agent_transcript:
+            transcript = agent_transcript
+    if isinstance(transcript, str) and transcript:
+        try:
+            declared = _declares_awaiting_human(_last_assistant_text(transcript))
+        except (OSError, ValueError):
+            declared = False
+        if declared:
+            return (
+                "HOOKS DAEMON: your STOPPING BECAUSE [awaiting-human] declaration was honoured, "
+                "but the daemon is down, so no awaiting-human marker was armed and no "
+                "stand-in cron was scheduled; protection is NOT active. " + fix
+            )
+    session = _safe_session(hi)
+    path = _stop_counter_path(daemon_root, session, event, agent)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        count = 0
+        if os.path.exists(path):
+            with open(path) as handle:
+                text = handle.read().strip()
+            count = int(text) if _is_int(text) else 0
+        count += 1
+        with open(path, "w") as handle:
+            handle.write(str(count) + "\n")
+    except OSError as exc:
+        print(
+            "HOOKS DAEMON: cannot count daemon-down stops, so this stop stays blocked: "
+            + path + ": " + str(exc),
+            file=sys.stderr,
+        )
+        return None
+    if count < _STOP_BOUND:
+        return None
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    line = "\t".join([session, stamp, str(count), reason_class, event]) + "\n"
+    try:
+        with open(os.path.join(daemon_root, "untracked", ".daemon-down-stops.log"), "a") as log:
+            log.write(line)
+    except OSError as exc:
+        print("HOOKS DAEMON: could not log the unguarded stop: " + str(exc), file=sys.stderr)
+    return (
+        "HOOKS DAEMON: the daemon has been down for " + str(count) + " consecutive stops, so "
+        "this stop is allowed rather than wedging the session; protection was NOT active "
+        "for this stop. " + fix
+    )
+
+
+def _reset_stop_bound(hi, daemon_root):
+    """The daemon answered: the daemon-down stop counts of this session start over."""
+    if not _is_absolute(daemon_root):
+        return
+    directory = os.path.join(daemon_root, "untracked")
+    prefix = ".daemon-down-stops." + _safe_session(hi) + "."
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            os.remove(path)
+        except OSError as exc:
+            print("HOOKS DAEMON: could not reset " + path + ": " + str(exc), file=sys.stderr)
+
+
 def _recovery_command(project_path, daemon_root, sub):
     """The exempt command a deny names: the launcher by absolute path, so it
     works from any directory, or None when this install s launcher is
@@ -271,8 +854,25 @@ def _launcher_for_a_human(project_path):
 
 def _recovery_advice(project_path, daemon_root):
     """The TO FIX lines every PreToolUse deny ends with."""
+    return _stale_notice(project_path, daemon_root) + _recovery_lines(project_path, daemon_root)
+
+
+def _stale_notice(project_path, daemon_root):
+    """The deny-reason lines naming a stale protected-paths snapshot, if any."""
+    config = _stale_config(project_path, daemon_root)
+    if config is None:
+        return []
+    return [
+        "NOTE: the protected-paths snapshot is stale: " + config + " is newer than",
+        "it, so .claude/ is locked down as well as the snapshot globs (only the",
+        "config and settings files stay readable). A daemon restart rewrites it.",
+    ]
+
+
+def _recovery_lines(project_path, daemon_root):
     restart = _recovery_command(project_path, daemon_root, "restart")
     repair = _recovery_command(project_path, daemon_root, "repair")
+    diagnose = _recovery_command(project_path, daemon_root, "diagnose")
     if restart is None:
         named_root = daemon_root or "unset"
         return [
@@ -290,6 +890,10 @@ def _recovery_advice(project_path, daemon_root):
         "restart cannot start it (a broken venv), run exactly",
         f"{repair}. A human can also",
         f"run it directly (! {restart}), since Edit is denied here too.",
+        f"To see why it will not start, run exactly {diagnose}.",
+        "Only read-only diagnostics (Read, ls, cat/head/tail of a project file,",
+        "git log) are allowed while the daemon is down; everything else is",
+        "denied.",
     ]
 '
 }
@@ -302,18 +906,42 @@ def _recovery_advice(project_path, daemon_root):
 # failure returns false (deny-by-default) -- this function decides whether a
 # call gets a CARVE-OUT, never whether it gets blocked outright.
 _hooks_daemon_stdin_is_recovery_command() {
+    _hooks_daemon_stdin_judge recovery
+}
+
+#
+# _hooks_daemon_stdin_judge MODE [EVENT CLASS] - Judge the hook_input JSON on
+# stdin. MODE recovery: exit 0 for an exempt recovery command. MODE permitted:
+# exit 0 for a recovery command or the read-only set allowed while the daemon
+# was never reached. MODE stop-bound: print the systemMessage JSON and exit 0
+# when a daemon-down Stop is let through, exit 1 to keep blocking. Unparseable
+# input is deny-by-default (exit 1); an unknown MODE exits 2.
+_hooks_daemon_stdin_judge() {
     local recovery_py
     _hooks_daemon_recovery_py recovery_py
     python3 -c "$recovery_py"'
 import json
 import sys
 
+mode, project_path, daemon_root = sys.argv[1:4]
 try:
     hi = json.load(sys.stdin)
 except Exception:
-    sys.exit(1)
-sys.exit(0 if _is_daemon_recovery_command(hi, sys.argv[1], sys.argv[2]) else 1)
-' "${PROJECT_PATH:-}" "${HOOKS_DAEMON_ROOT_DIR:-}"
+    hi = None
+if mode == "recovery":
+    sys.exit(0 if _is_daemon_recovery_command(hi, project_path, daemon_root) else 1)
+if mode == "permitted":
+    allowed = _is_daemon_recovery_command(hi, project_path, daemon_root)
+    allowed = allowed or _is_daemon_down_permitted(hi, project_path, daemon_root)
+    sys.exit(0 if allowed else 1)
+if mode == "stop-bound":
+    message = _stop_bound(hi, sys.argv[4], sys.argv[5], project_path, daemon_root)
+    if message is None:
+        sys.exit(1)
+    print(json.dumps({"systemMessage": message}))
+    sys.exit(0)
+sys.exit(2)
+' "$1" "${PROJECT_PATH:-}" "${HOOKS_DAEMON_ROOT_DIR:-}" "${2:-}" "${3:-}"
 }
 
 #
@@ -422,6 +1050,75 @@ sys.exit(0 if is_provision_call(hook_input, sys.argv[1]) else 1)
 }
 
 #
+# The events whose output contract defines hookSpecificOutput.additionalContext
+# (contracts/claude-code-hooks/<Event>.json). Claude Code validates hook output
+# strictly: hookSpecificOutput on any OTHER event (SessionEnd, PreCompact,
+# Notification, ...) invalidates the whole document, so those get the universal
+# top-level systemMessage instead. The one list every fail-open answer in this
+# file consults; tests pin it against the contracts.
+_HOOKS_DAEMON_CONTEXT_EVENTS="PreToolUse PostToolUse PostToolUseFailure PostToolBatch PostModelSwitch SessionStart SubagentStart Stop SubagentStop UserPromptExpansion UserPromptSubmit"
+
+#
+# _hooks_daemon_event_takes_context() - True when the event's output contract
+# accepts hookSpecificOutput.additionalContext.
+#
+# Args:
+#   $1 - event name
+_hooks_daemon_event_takes_context() {
+    [[ " $_HOOKS_DAEMON_CONTEXT_EVENTS " == *" ${1:-} "* ]]
+}
+
+#
+# _hooks_daemon_last_build_note() - Name the last venv build and its log.
+#
+# Reads the newest untracked/.venv-bootstrap-<fingerprint>.result (venv.sh venv_write_build_result) with
+# plain bash: no subprocess, so the stop hook's hot path stays cheap. Prints
+# nothing when no build has recorded a result.
+#
+# Args:
+#   $1 - the daemon directory
+_hooks_daemon_last_build_note() {
+    # One record per view (keyed by the venv fingerprint, like the build log);
+    # the stop hook cannot tell which view it is cheaply: the newest wins.
+    local record="" candidate key value
+    local result="" finished="" log=""
+    for candidate in "$1/untracked"/.venv-bootstrap-*.result; do
+        [[ -f "$candidate" ]] || continue
+        if [[ -z "$record" || "$candidate" -nt "$record" ]]; then
+            record="$candidate"
+        fi
+    done
+    [[ -n "$record" ]] || return 0
+    while IFS='=' read -r key value; do
+        case "$key" in
+            result) result="$value" ;;
+            finished_at) finished="$value" ;;
+            log) log="$value" ;;
+        esac
+    done < "$record"
+    [[ -n "$result" ]] || return 0
+    printf ' (last venv build: %s at %s; build log: %s)' "$result" "${finished:-unknown time}" "${log:-unknown}"
+}
+
+#
+# _hooks_daemon_fail_open_json() - Print the schema-valid fail-open document
+# carrying a message, for the event (jq encoder).
+#
+# additionalContext where the event's contract has it, else systemMessage.
+#
+# Args:
+#   $1 - event name (non-empty)
+#   $2 - message
+_hooks_daemon_fail_open_json() {
+    if _hooks_daemon_event_takes_context "$1"; then
+        jq -n --arg event "$1" --arg context "$2" \
+            '{"hookSpecificOutput": {"hookEventName": $event, "additionalContext": $context}}'
+    else
+        jq -n --arg msg "$2" '{"systemMessage": $msg}'
+    fi
+}
+
+#
 # _hooks_daemon_emit_needs_provision() - The answer to EVERY hook event in a
 # checkout that needs provisioning (Plan 00477 Tasks 3.1-3.3).
 #
@@ -434,7 +1131,8 @@ sys.exit(0 if is_provision_call(hook_input, sys.argv[1]) else 1)
 #   PreToolUse                       warn: additionalContext. block: a deny,
 #                                    unless the call is provision itself
 #   Stop, SubagentStop               warn: systemMessage. block: decision=block
-#   every other event                additionalContext
+#   every other event                additionalContext where its contract has
+#                                    one, else systemMessage
 #
 # With neither jq nor python3 nothing can encode the message, so a constant
 # answer is given: a deny (no command can be recognised as provision) for a
@@ -500,7 +1198,12 @@ $_HOOKS_DAEMON_UNPROVISIONED_MODE_NOTE"
                 shape="block"
             fi
             ;;
-        *) shape="context" ;;
+        *)
+            shape="context"
+            if ! _hooks_daemon_event_takes_context "$event_name"; then
+                shape="system"
+            fi
+            ;;
     esac
 
     if command -v jq > /dev/null; then
@@ -584,6 +1287,8 @@ emit_hook_error() {
     # time, below this function's definition, so the `:-` default covers the
     # one caller that runs before it (the init_path_error branch) under set -u.
     local _hooks_daemon_checkout="${PROJECT_PATH:-unknown checkout}"
+    local _hd_last_build_note
+    _hd_last_build_note="$(_hooks_daemon_last_build_note "${HOOKS_DAEMON_ROOT_DIR:-$_hooks_daemon_checkout/.claude/hooks-daemon}")"
 
     # Log to stderr for debugging (agent won't see this)
     echo "HOOKS DAEMON ERROR [$error_type]: $error_details" >&2
@@ -609,6 +1314,28 @@ emit_hook_error() {
         return 0
     fi
 
+    # Plan 00555 Task 2.6: a daemon-down Stop or SubagentStop is blocked, but
+    # only a bounded number of times in a row, or when the last message
+    # declares awaiting-human. The CI-enforced, unconfigured-repo and
+    # version-mismatch states keep their own unconditional answers.
+    if [[ ( "$event_name" == "Stop" || "$event_name" == "SubagentStop" ) \
+        && "$_HOOKS_DAEMON_CI_ENFORCED" != "true" \
+        && "$_HOOKS_DAEMON_REPO_UNCONFIGURED" != "true" \
+        && "$_HOOKS_DAEMON_VERSION_MISMATCH" != "true" ]]; then
+        local _hd_stop_class="standard"
+        if [[ "$_HOOKS_DAEMON_VENV_MISSING" == "true" ]]; then
+            _hd_stop_class="venv_missing"
+        elif [[ "$_HOOKS_DAEMON_NOT_INSTALLED" == "true" ]]; then
+            _hd_stop_class="not_installed"
+        fi
+        local _hd_stop_payload="" _hd_stop_answer="" _hd_stop_rc=0
+        IFS= read -r -d '' -t 2 _hd_stop_payload || _hd_stop_rc=$?
+        if _hd_stop_answer="$(_hooks_daemon_stdin_judge stop-bound "$event_name" "$_hd_stop_class" <<<"$_hd_stop_payload")"; then
+            printf '%s\n' "$_hd_stop_answer"
+            return 0
+        fi
+    fi
+
     # Plan 00466 N24 review 3 MA4: for PreToolUse, the STANDARD branch below
     # (an installed project whose daemon could not be reached at all --
     # ensure_daemon itself failed) now denies rather than fails open. The one
@@ -629,7 +1356,13 @@ emit_hook_error() {
         && "$_HOOKS_DAEMON_VENV_MISSING" != "true" \
         && "$_HOOKS_DAEMON_NOT_INSTALLED" != "true" \
         && "$_HOOKS_DAEMON_VERSION_MISMATCH" != "true" ]]; then
-        if _hooks_daemon_stdin_is_recovery_command; then
+        # The read-only set is for a daemon that was never reached; a relay
+        # hand-off means it WAS reached, so only the recovery carve-out applies.
+        local _hd_judge_mode="permitted"
+        if [[ -n "${_HOOKS_DAEMON_RELAY_FAILED:-}" ]]; then
+            _hd_judge_mode="recovery"
+        fi
+        if _hooks_daemon_stdin_judge "$_hd_judge_mode"; then
             _pretooluse_deny="false"
         else
             _pretooluse_deny="true"
@@ -728,13 +1461,18 @@ certain no other environment's venv lives there."
         fi
 
         local _hd_venv_state_note=""
+        # Tool calls are not judged while the build runs (RULING-3.2, Plan 00488).
+        local _hd_build_window_guidance="Until the status line clears, keep to reads and ordinary edits. Do not commit,
+push, delete branches or touch protected files meanwhile: no guard is judging
+these calls."
         case "$_HOOKS_DAEMON_BOOTSTRAP_STATE" in
             started)
                 _hd_venv_missing_remedy="A BUILD HAS STARTED — nothing to do but wait.
 The missing venv is being built in the background for this project path only,
 under the venv build lock. Other environments' venvs are not touched.
 Build log: $_HOOKS_DAEMON_BOOTSTRAP_LOG
-When it finishes, the next hook starts the daemon on its own."
+When it finishes, the next hook starts the daemon on its own.
+$_hd_build_window_guidance"
                 _hd_venv_state_note=" - a venv build is running in the background"
                 ;;
             running)
@@ -747,7 +1485,8 @@ Build process: pid $_HOOKS_DAEMON_BOOTSTRAP_PID, running for ${_HOOKS_DAEMON_BOO
 Build log: ${_HOOKS_DAEMON_BOOTSTRAP_LOG:-not recorded here (another process, such as an upgrade or a repair, holds the venv build lock)}${_hd_build_who}
 When it finishes, the next hook starts the daemon, or starts this path's own
 build if the one running belonged to another environment. A background build
-is stopped and reported as failed if it outlives its bound."
+is stopped and reported as failed if it outlives its bound.
+$_hd_build_window_guidance"
                 _hd_venv_state_note=" - a venv build is running in the background"
                 ;;
             failed)
@@ -838,24 +1577,33 @@ $_hd_venv_missing_remedy")
         # daemon.expected_version config key (a pull changed it), a clone ahead
         # of it is a DOWNGRADE the project asked for, not a stale header, and the
         # message says so; the regenerate remedy stays for the header source.
+        #
+        # Plan 00477 Task 5.2a: the clone being at another version than the one
+        # the repository expects is a SYNC, and the remedy is provision, which
+        # checks out exactly the expected tag, runs that release's pre-deploy
+        # gate, rebuilds the venv and restarts. Upgrade stays the route for
+        # moving the PROJECT itself to a new version, so the message says which
+        # case this is.
         local _hd_remedy_1 _hd_remedy_2 _hd_headline _hd_expected_from
-        local _hd_upgrade_cmd="  Use the hooks-daemon skill to upgrade (Skill tool: skill=hooks-daemon, args=upgrade $_HOOKS_DAEMON_TRACKED_VERSION)"
+        local _hd_sync_cmd="  bash .claude/provision.sh
+It checks out exactly v$_HOOKS_DAEMON_TRACKED_VERSION, runs that release's pre-deploy gate, rebuilds the venv and restarts the daemon. It refuses a clone with local changes, writes no tracked file, and a failed sync puts v$_HOOKS_DAEMON_CLONE_VERSION back.
+To move the PROJECT to another version instead (and change daemon.expected_version), use the hooks-daemon skill to upgrade (Skill tool: skill=hooks-daemon, args=upgrade <version>)."
         if [[ "${_HOOKS_DAEMON_EXPECTED_VERSION_SOURCE:-}" == "config" ]]; then
             _hd_headline="HOOKS DAEMON: version drift — installed clone v$_HOOKS_DAEMON_CLONE_VERSION, this project expects v$_HOOKS_DAEMON_TRACKED_VERSION"
             _hd_expected_from="Expected version: v$_HOOKS_DAEMON_TRACKED_VERSION (daemon.expected_version in .claude/hooks-daemon.yaml)"
             if _version_lt "$_HOOKS_DAEMON_CLONE_VERSION" "$_HOOKS_DAEMON_TRACKED_VERSION"; then
-                _hd_remedy_1="TO SYNC, this is an UPGRADE — a human runs:"
+                _hd_remedy_1="TO SYNC, this is an UPGRADE of the clone — a person or an agent runs, from the project root:"
             else
-                _hd_remedy_1="TO SYNC, this is a DOWNGRADE — v$_HOOKS_DAEMON_TRACKED_VERSION is OLDER than the installed v$_HOOKS_DAEMON_CLONE_VERSION. Confirm it is intended (the commit may have come from an older checkout; if not, correct daemon.expected_version). A human runs:"
+                _hd_remedy_1="TO SYNC, this is a DOWNGRADE — v$_HOOKS_DAEMON_TRACKED_VERSION is OLDER than the installed v$_HOOKS_DAEMON_CLONE_VERSION. Confirm it is intended (the commit may have come from an older checkout; if not, correct daemon.expected_version). A person or an agent runs, from the project root:"
             fi
-            _hd_remedy_2="$_hd_upgrade_cmd
+            _hd_remedy_2="$_hd_sync_cmd
 Nothing has been changed: hooks never move the daemon to another version themselves."
         else
             _hd_headline="HOOKS DAEMON: version mismatch — installed clone v$_HOOKS_DAEMON_CLONE_VERSION, tracked assets v$_HOOKS_DAEMON_TRACKED_VERSION"
             _hd_expected_from="Expected version: v$_HOOKS_DAEMON_TRACKED_VERSION (the .claude/HOOKS-DAEMON.md header)"
             if _version_lt "$_HOOKS_DAEMON_CLONE_VERSION" "$_HOOKS_DAEMON_TRACKED_VERSION"; then
-                _hd_remedy_1="TO FIX — upgrade the clone to the version this repository expects:"
-                _hd_remedy_2="$_hd_upgrade_cmd"
+                _hd_remedy_1="TO FIX — sync the clone to the version this repository expects, from the project root:"
+                _hd_remedy_2="$_hd_sync_cmd"
             else
                 _hd_remedy_1="TO FIX — the TRACKED assets are the stale half here; regenerate and commit them:"
                 _hd_remedy_2="  Run generate-docs from the installed clone, then commit the resulting diff."
@@ -952,6 +1700,28 @@ Nothing has been changed: hooks never move the daemon to another version themsel
             "$_hd_advice")
     fi
 
+    # An unsupported system Python is the real cause behind a "not installed" or
+    # "venv missing" answer, and the advice those give (install the daemon) cannot
+    # succeed on it. Say what is wrong instead: the version found, the version
+    # required, and to upgrade. Only the MESSAGE changes; every flag, and so every
+    # event's allow/block decision below, is untouched, so this stays fail-open.
+    if [[ "$_HOOKS_DAEMON_NOT_INSTALLED" == "true" || "$_HOOKS_DAEMON_VENV_MISSING" == "true" ]]; then
+        _detect_unsupported_python
+        if [[ -n "$_HOOKS_DAEMON_UNSUPPORTED_PYTHON" ]]; then
+            context_msg=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s' \
+                "HOOKS DAEMON: INACTIVE - UNSUPPORTED PYTHON VERSION" \
+                "" \
+                "The python3 in this environment is $_HOOKS_DAEMON_UNSUPPORTED_PYTHON, but the hooks daemon requires Python $_HOOKS_DAEMON_MIN_PYTHON or later." \
+                "Checkout: $_hooks_daemon_checkout" \
+                "" \
+                "ALL safety handlers, code quality checks, and workflow enforcement are INACTIVE. Claude Code itself works normally." \
+                "" \
+                "TO FIX - upgrade Python: install Python $_HOOKS_DAEMON_MIN_PYTHON or later (for example python3.12) and make it the python3 on PATH." \
+                "Then use the hooks-daemon skill to install or upgrade the daemon (Skill tool: skill=hooks-daemon, args=install)," \
+                "and restart your Claude session for hooks to activate.")
+        fi
+    fi
+
     # Event-specific JSON formatting. jq is used only on this pure-error path
     # (the hot-path transport is jq-free since Plan 00156); a jq-less fallback
     # follows below for hosts without it.
@@ -972,14 +1742,13 @@ Nothing has been changed: hooks never move the daemon to another version themsel
             # CI enforced: hard deny/block for ALL event types to prevent work
             local ci_reason="Hooks daemon REQUIRED (ci_enabled: true) but not installed"
             if [[ "$event_name" == "PreToolUse" ]]; then
-                jq -n --arg reason "$context_msg" \
-                    '{"decision": "deny", "reason": $reason}'
+                jq -n --arg event "$event_name" --arg reason "$context_msg" \
+                    '{"hookSpecificOutput": {"hookEventName": $event, "permissionDecision": "deny", "permissionDecisionReason": $reason}}'
             elif [[ "$event_name" == "Stop" || "$event_name" == "SubagentStop" ]]; then
                 jq -n --arg reason "$ci_reason" \
                     '{"decision": "block", "reason": $reason}'
             else
-                jq -n --arg event "$event_name" --arg context "$context_msg" \
-                    '{"hookSpecificOutput": {"hookEventName": $event, "additionalContext": $context}}'
+                _hooks_daemon_fail_open_json "$event_name" "$context_msg"
             fi
         elif [[ "$_HOOKS_DAEMON_VENV_MISSING" == "true" ]]; then
             # Venv missing for this path: Stop/SubagentStop block, others
@@ -991,8 +1760,7 @@ Nothing has been changed: hooks never move the daemon to another version themsel
                 jq -n --arg reason "$venv_block_reason" \
                     '{"decision": "block", "reason": $reason}'
             else
-                jq -n --arg event "$event_name" --arg context "$context_msg" \
-                    '{"hookSpecificOutput": {"hookEventName": $event, "additionalContext": $context}}'
+                _hooks_daemon_fail_open_json "$event_name" "$context_msg"
             fi
         elif [[ "$_HOOKS_DAEMON_NOT_INSTALLED" == "true" ]]; then
             # Not installed: Stop/SubagentStop block, others fail-open with install guidance.
@@ -1004,22 +1772,20 @@ Nothing has been changed: hooks never move the daemon to another version themsel
                     "Hooks daemon not installed at $_hooks_daemon_checkout - protection not active" \
                     '{"decision": "block", "reason": $reason}'
             else
-                jq -n --arg event "$event_name" --arg context "$context_msg" \
-                    '{"hookSpecificOutput": {"hookEventName": $event, "additionalContext": $context}}'
+                _hooks_daemon_fail_open_json "$event_name" "$context_msg"
             fi
         else
             # Standard: Stop/SubagentStop block; PreToolUse denies (Plan
             # 00466 N24 review 3 MA4) unless stdin was the exact recovery
             # command; every other event fails open with context.
             if [[ "$event_name" == "Stop" || "$event_name" == "SubagentStop" ]]; then
-                jq -n --arg reason "Hooks daemon not running - protection not active" \
+                jq -n --arg reason "Hooks daemon not running - protection not active$_hd_last_build_note" \
                     '{"decision": "block", "reason": $reason}'
             elif [[ "$event_name" == "PreToolUse" && "$_pretooluse_deny" == "true" ]]; then
                 jq -n --arg event "$event_name" --arg reason "$_pretooluse_deny_msg" \
                     '{"hookSpecificOutput": {"hookEventName": $event, "permissionDecision": "deny", "permissionDecisionReason": $reason}}'
             else
-                jq -n --arg event "$event_name" --arg context "$context_msg" \
-                    '{"hookSpecificOutput": {"hookEventName": $event, "additionalContext": $context}}'
+                _hooks_daemon_fail_open_json "$event_name" "$context_msg"
             fi
         fi
     else
@@ -1035,8 +1801,18 @@ Nothing has been changed: hooks never move the daemon to another version themsel
 import json
 import sys
 
-event_name, context_msg, ci_enforced, not_installed, checkout, venv_missing, venv_block_reason, pretooluse_deny, pretooluse_deny_msg = sys.argv[1:10]
+event_name, context_msg, ci_enforced, not_installed, checkout, venv_missing, venv_block_reason, pretooluse_deny, pretooluse_deny_msg, context_events, last_build_note = sys.argv[1:12]
 stop_events = ("Stop", "SubagentStop")
+
+
+def fail_open(event, msg):
+    # additionalContext only where the event contract has it (the shell list in
+    # _HOOKS_DAEMON_CONTEXT_EVENTS, passed in); otherwise the universal
+    # systemMessage, since hookSpecificOutput invalidates the whole document.
+    if event in context_events.split():
+        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": msg}}
+    return {"systemMessage": msg}
+
 
 if not event_name:
     # No event name: see the jq branch above. systemMessage is universal, so it
@@ -1046,11 +1822,17 @@ if not event_name:
     resp = {"systemMessage": context_msg}
 elif ci_enforced == "true":
     if event_name == "PreToolUse":
-        resp = {"decision": "deny", "reason": context_msg}
+        resp = {
+            "hookSpecificOutput": {
+                "hookEventName": event_name,
+                "permissionDecision": "deny",
+                "permissionDecisionReason": context_msg,
+            }
+        }
     elif event_name in stop_events:
         resp = {"decision": "block", "reason": "Hooks daemon REQUIRED (ci_enabled: true) but not installed"}
     else:
-        resp = {"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": context_msg}}
+        resp = fail_open(event_name, context_msg)
 elif venv_missing == "true":
     # Clone present, venv missing for this path: same reasoning as the jq
     # branch above -- the block reason must not read as plain NOT_INSTALLED,
@@ -1059,7 +1841,7 @@ elif venv_missing == "true":
     if event_name in stop_events:
         resp = {"decision": "block", "reason": venv_block_reason}
     else:
-        resp = {"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": context_msg}}
+        resp = fail_open(event_name, context_msg)
 elif not_installed == "true":
     if event_name in stop_events:
         resp = {
@@ -1067,13 +1849,16 @@ elif not_installed == "true":
             "reason": f"Hooks daemon not installed at {checkout} - protection not active",
         }
     else:
-        resp = {"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": context_msg}}
+        resp = fail_open(event_name, context_msg)
 else:
     # Standard: Stop/SubagentStop block; PreToolUse denies (Plan 00466 N24
     # review 3 MA4) unless stdin was the exact recovery command; every
     # other event fails open with context.
     if event_name in stop_events:
-        resp = {"decision": "block", "reason": "Hooks daemon not running - protection not active"}
+        resp = {
+            "decision": "block",
+            "reason": "Hooks daemon not running - protection not active" + last_build_note,
+        }
     elif event_name == "PreToolUse" and pretooluse_deny == "true":
         resp = {
             "hookSpecificOutput": {
@@ -1083,12 +1868,13 @@ else:
             }
         }
     else:
-        resp = {"hookSpecificOutput": {"hookEventName": event_name, "additionalContext": context_msg}}
+        resp = fail_open(event_name, context_msg)
 
 print(json.dumps(resp))
 ' "$event_name" "$context_msg" "$_HOOKS_DAEMON_CI_ENFORCED" "$_HOOKS_DAEMON_NOT_INSTALLED" \
             "$_hooks_daemon_checkout" "$_HOOKS_DAEMON_VENV_MISSING" "$venv_block_reason" \
-            "$_pretooluse_deny" "$_pretooluse_deny_msg" || {
+            "$_pretooluse_deny" "$_pretooluse_deny_msg" "$_HOOKS_DAEMON_CONTEXT_EVENTS" \
+            "$_hd_last_build_note" || {
             # No jq and no working python3: nothing can encode the reason, but
             # a deny must still reach Claude Code (Plan 00466 round 3, R2-1).
             local _hd_encoder_rc=$?
@@ -1123,11 +1909,51 @@ fi
 
 # Load environment overrides if present (for self-installation or custom setups)
 if [[ -f "$PROJECT_PATH/.claude/hooks-daemon.env" ]]; then
+    # The env file is the project's own and is not in this repository, so shellcheck cannot follow it.
     # shellcheck disable=SC1091
     source "$PROJECT_PATH/.claude/hooks-daemon.env"
 fi
 
-# Set daemon root directory (defaults to .claude/hooks-daemon, can be overridden)
+#
+# _is_raw_self_install_clone() - Is this a fresh clone of the daemon's OWN repository?
+#
+# Plan 00488 Task 3.4. .claude/hooks-daemon.env is gitignored, so a fresh clone
+# of this repository has none, and without it the daemon is looked for in
+# .claude/hooks-daemon/ (the client layout) and never found. The env file's
+# whole content is "the root is the project itself", which a raw clone can
+# derive instead of waiting for a human to run scripts/bootstrap-self-install.sh.
+#
+# Every marker must hold, so that no client project can match: the daemon's
+# source package, the client installer, the two self-install scripts, a
+# pyproject.toml that names this project, and NO real clone under
+# .claude/hooks-daemon (its own pyproject.toml; the self-install daemon's bare
+# bin/ link has none). Plain greps and file tests only: no venv exists yet.
+#
+# Returns 0 if so, 1 otherwise.
+#
+_is_raw_self_install_clone() {
+    [[ ! -f "$PROJECT_PATH/.claude/hooks-daemon.env" ]] || return 1
+    [[ ! -f "$PROJECT_PATH/.claude/hooks-daemon/pyproject.toml" ]] || return 1
+    # The one shell self-install test lives in mode_guard.sh. A client project
+    # has no such file, so its absence is itself a "no".
+    local guard="$PROJECT_PATH/scripts/install/mode_guard.sh"
+    [[ -f "$guard" ]] || return 1
+    # shellcheck source=scripts/install/mode_guard.sh
+    source "$guard"
+    is_self_install_checkout "$PROJECT_PATH" || return 1
+    [[ -f "$PROJECT_PATH/install.py" ]] || return 1
+    [[ -f "$PROJECT_PATH/scripts/bootstrap-self-install.sh" ]] || return 1
+    [[ -f "$PROJECT_PATH/scripts/venv_bootstrap.sh" ]] || return 1
+    [[ -f "$PROJECT_PATH/pyproject.toml" ]] || return 1
+    grep -qE '^name = "claude-code-hooks-daemon"' "$PROJECT_PATH/pyproject.toml"
+}
+
+# Set daemon root directory (defaults to .claude/hooks-daemon, can be overridden).
+# A raw clone of the daemon's own repository supplies the root its missing env
+# file would have, so it reaches the venv self-heal with no manual step.
+if [[ -z "${HOOKS_DAEMON_ROOT_DIR:-}" ]] && _is_raw_self_install_clone; then
+    HOOKS_DAEMON_ROOT_DIR="$PROJECT_PATH"
+fi
 HOOKS_DAEMON_ROOT_DIR="${HOOKS_DAEMON_ROOT_DIR:-$PROJECT_PATH/.claude/hooks-daemon}"
 
 #
@@ -1215,6 +2041,44 @@ fi
 # (HOOKS_DAEMON_PYTHON or a discovered venv-*/bin/python), never bare
 # `python3`. The scan-fallback handles cross-fingerprint resolution.
 PYTHON_CMD=""  # populated lazily by _resolve_python_cmd
+
+# _detect_unsupported_python() - Is the system python3 older than the daemon needs?
+#
+# Sets _HOOKS_DAEMON_UNSUPPORTED_PYTHON to the python3 version when it is below
+# the minimum, and _HOOKS_DAEMON_MIN_PYTHON to that minimum; both are empty
+# otherwise. Always returns 0 and never fails the caller: a missing python3, an
+# unreadable pyproject.toml or an unparseable version all mean "not shown to be
+# unsupported", which leaves the existing answer unchanged (fail-open).
+_detect_unsupported_python() {
+    _HOOKS_DAEMON_UNSUPPORTED_PYTHON=""
+    _HOOKS_DAEMON_MIN_PYTHON=""
+    if [[ -z "$(command -v python3)" ]]; then
+        return 0
+    fi
+
+    local min="$_HOOKS_DAEMON_MIN_PYTHON_FALLBACK"
+    local pyproject="${HOOKS_DAEMON_ROOT_DIR:-}/pyproject.toml"
+    local line=""
+    if [[ -n "${HOOKS_DAEMON_ROOT_DIR:-}" && -f "$pyproject" ]]; then
+        line="$(grep -E '^requires-python' "$pyproject")" || line=""
+    fi
+    if [[ "$line" =~ ([0-9]+\.[0-9]+) ]]; then
+        min="${BASH_REMATCH[1]}"
+    fi
+
+    local found=""
+    found="$(python3 -c 'import sys; v = sys.version_info; print("%d.%d.%d" % (v[0], v[1], v[2]))')" || found=""
+    if [[ ! "$found" =~ ^([0-9]+)\.([0-9]+)\. ]]; then
+        return 0
+    fi
+    local found_major="${BASH_REMATCH[1]}" found_minor="${BASH_REMATCH[2]}"
+    local min_major="${min%%.*}" min_minor="${min#*.}"
+    if (( found_major < min_major || (found_major == min_major && found_minor < min_minor) )); then
+        _HOOKS_DAEMON_UNSUPPORTED_PYTHON="$found"
+        _HOOKS_DAEMON_MIN_PYTHON="$min"
+    fi
+    return 0
+}
 
 # Plan 00104 Phase 4: delegate to canonical library at
 # ${HOOKS_DAEMON_ROOT_DIR}/scripts/lib/resolve_venv.sh. The library invokes
@@ -1395,32 +2259,112 @@ _exec_bit_selfheal
 # Generate hostname-based suffix for path isolation
 _hostname_suffix=$(_get_hostname_suffix)
 
-# Allow environment variable overrides (for testing)
-SOCKET_PATH="${CLAUDE_HOOKS_SOCKET_PATH:-$_untracked_dir/daemon${_hostname_suffix}.sock}"
-PID_PATH="${CLAUDE_HOOKS_PID_PATH:-$_untracked_dir/daemon${_hostname_suffix}.pid}"
-
-# Socket discovery file: when the default socket path exceeds the AF_UNIX
-# length limit (108 bytes), the Python daemon falls back to a shorter path
-# (XDG_RUNTIME_DIR, /run/user/, or /tmp) and writes the actual socket path
-# to a discovery file. Read it if the default socket doesn't exist.
-if [[ -z "${CLAUDE_HOOKS_SOCKET_PATH:-}" ]] && [[ ! -S "$SOCKET_PATH" ]]; then
-    _discovery_file="$_untracked_dir/daemon${_hostname_suffix}.socket-path"
-    if [[ -f "$_discovery_file" ]]; then
-        _discovered_path=$(cat "$_discovery_file" 2>/dev/null)
-        if [[ -n "$_discovered_path" ]] && [[ -S "$_discovered_path" ]]; then
-            SOCKET_PATH="$_discovered_path"
-            # The daemon that fell back put its PID file beside that socket
-            # under the same stem (paths.get_pid_path mirrors get_socket_path),
-            # so the PID path must follow too. Left at the long default,
-            # is_daemon_running finds no PID, `cli start` then sees a live
-            # socket that is "not ours" and refuses it, and every forwarder
-            # reports daemon_startup_failed while status shows RUNNING.
-            if [[ -z "${CLAUDE_HOOKS_PID_PATH:-}" ]]; then
-                PID_PATH="${_discovered_path%.sock}.pid"
+# Plan 00647: an override that cannot belong to this user (under another uid's
+# /run/user/<N>, or in an existing directory another uid owns) is a stale copy
+# from another seat: ignore it, warn, and use the computed default. Mirrors
+# paths.foreign_override_reason so this forwarder and the CLI agree.
+_hooks_daemon_drop_foreign_override() {
+    local var="$1" value="${!1:-}" reason=""
+    [[ -n "$value" ]] || return 0
+    # Root can bind anywhere: nothing to reject.
+    [[ "$EUID" -ne 0 ]] || return 0
+    # No subprocess: EUID is a builtin and -w tests writability by the effective
+    # uid. Writability, not ownership: a bind-mounted directory another uid owns
+    # but this one can write is usable.
+    if [[ "$value" =~ ^/run/user/([0-9]+)(/|$) ]] && [[ "${BASH_REMATCH[1]}" != "$EUID" ]]; then
+        reason="it is under /run/user/${BASH_REMATCH[1]}, another user's runtime directory"
+    else
+        # The parent as paths.foreign_override_reason computes it (Path.parent):
+        # "/" for "/x.sock", "." for a bare "x.sock".
+        local parent="${value%/*}" probe
+        [[ "$value" == */* ]] || parent="."
+        [[ -n "$parent" ]] || parent="/"
+        if [[ -d "$parent" ]]; then
+            [[ -w "$parent" ]] || reason="its directory $parent is not writable by uid $EUID"
+        else
+            # A parent that is missing is fine (the daemon creates it), but one
+            # whose nearest existing ancestor cannot be searched cannot be
+            # inspected: stat fails with EACCES, which paths treats as foreign.
+            probe="$parent"
+            while [[ ! -d "$probe" && "$probe" == */* ]]; do
+                probe="${probe%/*}"
+                [[ -n "$probe" ]] || probe="/"
+            done
+            if [[ -d "$probe" && ! -x "$probe" ]]; then
+                reason="its directory $parent cannot be inspected"
             fi
         fi
     fi
-fi
+    [[ -n "$reason" ]] || return 0
+    echo "WARNING: ignoring ${var}=${value}: ${reason}. Using the computed default path instead. A stale override in .claude/hooks-daemon.env is the likely cause; remove it." >&2
+    unset "$var"
+}
+_hooks_daemon_drop_foreign_override CLAUDE_HOOKS_SOCKET_PATH
+_hooks_daemon_drop_foreign_override CLAUDE_HOOKS_PID_PATH
+
+# Allow environment variable overrides (for testing)
+SOCKET_PATH="${CLAUDE_HOOKS_SOCKET_PATH:-$_untracked_dir/daemon${_hostname_suffix}.sock}"
+PID_PATH="${CLAUDE_HOOKS_PID_PATH:-$_untracked_dir/daemon${_hostname_suffix}.pid}"
+# What the caller asked for. Discovery steers only this forwarder's connect and
+# readiness poll; `cli start` is handed these, so a deliberately changed
+# override takes effect even when a crashed daemon left a socket file at the
+# discovered path (Plan 00647 round 2).
+_HOOKS_DAEMON_REQUESTED_SOCKET_PATH="$SOCKET_PATH"
+_HOOKS_DAEMON_REQUESTED_PID_PATH="$PID_PATH"
+
+# Socket discovery file: when the socket path exceeds the AF_UNIX length
+# limit (104 = paths._UNIX_SOCKET_PATH_LIMIT), the daemon binds a short
+# fallback instead (paths.fit_socket_path, the one place that decides it) and,
+# once bound, publishes the path it bound in a discovery file. Followed when
+# no socket exists at SOCKET_PATH and the caller did not pin one that fits:
+# here, and again by start_daemon's readiness poll, so the hook that starts
+# the daemon also reaches it (Plan 00628).
+_hooks_daemon_follow_discovery() {
+    # ${#var} counts BYTES only in the C locale; the AF_UNIX limit is in bytes,
+    # as paths._over_socket_limit measures it.
+    local LC_ALL=C
+    # Decided afresh from what was requested on every call: the poll calls this
+    # again, and a path adopted earlier must not stick once the requested one
+    # has a socket of its own.
+    SOCKET_PATH="$_HOOKS_DAEMON_REQUESTED_SOCKET_PATH"
+    PID_PATH="$_HOOKS_DAEMON_REQUESTED_PID_PATH"
+    [[ -S "$SOCKET_PATH" ]] && return 0
+    # A pinned override that fits but has no socket is followed to the
+    # discovery file's live socket (Plan 00647): the daemon of this project is
+    # healthy elsewhere, and waiting on the stale pinned path would report
+    # daemon_startup_failed for a working daemon. Cheap file tests only.
+    local override_abandoned=false
+    [[ -n "${CLAUDE_HOOKS_SOCKET_PATH:-}" ]] && override_abandoned=true
+    local discovery_file="$_untracked_dir/daemon${_hostname_suffix}.socket-path"
+    [[ -f "$discovery_file" ]] || return 0
+    # `read` is a builtin (no fork on every hook call). It returns non-zero at
+    # EOF without a trailing newline yet still fills the variable, so only a
+    # failure that left nothing (an unreadable file) ends the follow.
+    local discovered=""
+    if ! read -r discovered 2>/dev/null < "$discovery_file" && [[ -z "$discovered" ]]; then
+        return 0
+    fi
+    if [[ -z "$discovered" ]] || [[ ! -S "$discovered" ]]; then
+        return 0
+    fi
+    SOCKET_PATH="$discovered"
+    # The daemon that fell back put its PID file beside that socket under the
+    # same stem (paths.fit_pid_path mirrors fit_socket_path), so the PID path
+    # must follow too. Left at the long default, is_daemon_running finds no
+    # PID, `cli start` then sees a live socket that is "not ours" and refuses
+    # it, and every forwarder reports daemon_startup_failed while status shows
+    # RUNNING. Only when the PID path ITSELF overflows (fit_pid_path decides on
+    # the PID path's own length): its socket is one character longer, so at
+    # exactly the limit the socket falls back while the PID file stays in the
+    # untracked dir, and following the socket would look where nothing was
+    # written. A pinned PID path that fits is the caller's and stays.
+    # An abandoned socket override takes its PID path with it unless the pinned
+    # PID file really exists.
+    if ((${#PID_PATH} > 104)) || { [[ "$override_abandoned" == true ]] && [[ ! -f "$PID_PATH" ]]; }; then
+        PID_PATH="${discovered%.sock}.pid"
+    fi
+}
+_hooks_daemon_follow_discovery
 
 # Daemon startup timeout (deciseconds - 1/10th second units).
 #
@@ -1445,6 +2389,19 @@ DAEMON_STARTUP_TIMEOUT=150
 # Twin of Timeout.HOOK_START_DEADLINE_SEC.
 _HOOKS_DAEMON_START_DEADLINE=15
 
+# Plan 00495 Task 2.7: a DISPLAY-line forwarder (the status line) sets
+# _HOOKS_DAEMON_NONBLOCKING_START=true in front of ensure_daemon. Its start
+# is then waited on for only _HOOKS_DAEMON_NONBLOCKING_DEADLINE seconds, and
+# a daemon that is alive but not yet answering counts as STARTING (not
+# failed) however long it takes: the start carries on in the background and
+# the forwarder prints the loading line. Hooks that judge a call never set it.
+_HOOKS_DAEMON_NONBLOCKING_START=false
+_HOOKS_DAEMON_NONBLOCKING_DEADLINE=1
+
+# What the status line shows while the daemon is starting. Twin of
+# EventID.STATUS_LINE.daemon_loading_stdout.
+_HOOKS_DAEMON_STATUS_LOADING_TEXT="⏳ hooks daemon loading…"
+
 # Export paths for use by forwarder scripts
 export HOOKS_DAEMON_ROOT_DIR
 export SOCKET_PATH
@@ -1464,6 +2421,7 @@ export PROJECT_PATH
 #
 validate_venv() {
     VENV_ERROR=""
+    local diagnosis=""
 
     # Plan 00099: lazy fingerprint-keyed venv resolution (paid only on daemon
     # startup, never on hot path). No-op on subsequent calls.
@@ -1477,30 +2435,86 @@ validate_venv() {
         local resolve_rv=0
         _resolve_python_cmd || resolve_rv=$?
         if [ "$resolve_rv" -ne 0 ]; then
-            VENV_ERROR="Venv Python could not be resolved (exit $resolve_rv). Run: cd $HOOKS_DAEMON_ROOT_DIR && uv sync"
+            diagnosis="$(_venv_start_diagnosis)"
+            VENV_ERROR="Venv Python could not be resolved (exit $resolve_rv).
+$diagnosis"
             return 1
         fi
     fi
 
+    # Plan 00555 Task 2.4: every failure below names the venv's actual state
+    # and the one fix (bin/hooks-daemon repair), never a bare `uv sync`.
+    local venv_dir=""
+    if [[ -n "$PYTHON_CMD" ]]; then
+        venv_dir="$(dirname "$(dirname "$PYTHON_CMD")")"
+    fi
+
     # Check venv Python binary exists
     if [[ -z "$PYTHON_CMD" || ! -f "$PYTHON_CMD" ]]; then
-        VENV_ERROR="Venv Python not found at ${PYTHON_CMD:-<unresolved>}. Run: cd $HOOKS_DAEMON_ROOT_DIR && uv sync"
+        diagnosis="$(_venv_start_diagnosis "$venv_dir")"
+        VENV_ERROR="Venv Python not found at ${PYTHON_CMD:-<unresolved>}.
+$diagnosis"
         return 1
     fi
 
     # Check venv Python is executable
     if [[ ! -x "$PYTHON_CMD" ]]; then
-        VENV_ERROR="Venv Python not executable at $PYTHON_CMD. Run: cd $HOOKS_DAEMON_ROOT_DIR && uv sync"
+        diagnosis="$(_venv_start_diagnosis "$venv_dir")"
+        VENV_ERROR="Venv Python not executable at $PYTHON_CMD.
+$diagnosis"
         return 1
     fi
 
     # Check key package is importable
     if ! "$PYTHON_CMD" -c "import claude_code_hooks_daemon" 2>/dev/null; then
-        VENV_ERROR="Cannot import claude_code_hooks_daemon. Venv may be broken (stale .pth files or Python version mismatch). Run: cd $HOOKS_DAEMON_ROOT_DIR && uv sync"
+        diagnosis="$(_venv_start_diagnosis "$venv_dir")"
+        VENV_ERROR="Cannot import claude_code_hooks_daemon.
+$diagnosis"
         return 1
     fi
 
     return 0
+}
+
+#
+# _venv_start_diagnosis() - Print why the daemon cannot start from a venv
+# (Plan 00555 Task 2.4): interpreter version, the venv's pyvenv.cfg version,
+# whether its site-packages is on sys.path, and the one fix command.
+#
+# $1 is the venv directory; without it every untracked/venv-* is diagnosed.
+# paths.py is run by file path under the venv's own bin/python. That
+# interpreter still runs when the venv cannot import the daemon package, and
+# paths.py is stdlib-only, so the report works when the venv is exactly what
+# is broken. A bare PATH python3 could be older than requires-python. Exit 0
+# (healthy) and 1 (unhealthy) are both reports; any other status means the
+# interpreter did not run, so the next candidate is tried. Always prints at
+# least the fix line.
+#
+_venv_start_diagnosis() {
+    local paths_py="${HOOKS_DAEMON_ROOT_DIR}/src/claude_code_hooks_daemon/daemon/paths.py"
+    local -a venv_args=() candidates=()
+    if [[ -n "${1:-}" ]]; then
+        venv_args=(--venv-dir "$1")
+        candidates=("$1/bin/python")
+    else
+        candidates=("$HOOKS_DAEMON_ROOT_DIR"/untracked/venv-*/bin/python)
+    fi
+    local out="" rv interpreter
+    if [[ -f "$paths_py" ]]; then
+        for interpreter in "${candidates[@]}"; do
+            rv=0
+            out="$("$interpreter" "$paths_py" diagnose-venv --daemon-dir "$HOOKS_DAEMON_ROOT_DIR" \
+                ${venv_args[@]+"${venv_args[@]}"} 2>&1)" || rv=$?
+            if [[ "$rv" -le 1 ]]; then
+                break
+            fi
+            out=""
+        done
+    fi
+    if [[ -z "$out" ]]; then
+        out="fix: ${HOOKS_DAEMON_ROOT_DIR}/bin/hooks-daemon repair"
+    fi
+    printf '%s\n' "$out"
 }
 
 #
@@ -1775,6 +2789,15 @@ start_daemon() {
         return 0
     fi
 
+    # Plan 00477 Task 5.2: provision is switching the clone to another version
+    # and starts the new daemon itself. Not starting one from a half-switched
+    # clone, this hook answers as for a daemon that is still starting.
+    if _daemon_switch_in_progress; then
+        _HOOKS_DAEMON_STARTING=true
+        echo "HOOKS DAEMON: provision is switching the daemon to another version; no daemon is started mid-switch" >&2
+        return 1
+    fi
+
     # Validate venv before attempting startup (fail-fast with actionable error)
     if ! validate_venv; then
         echo "ERROR: Venv validation failed: $VENV_ERROR" >&2
@@ -1830,10 +2853,15 @@ start_daemon() {
     # launcher still writing once the hook has answered gets EPIPE, which
     # only its parent meets, after the fork: the daemon keeps starting. Its
     # stdin is not the hook's, which carries the call to judge.
+    #
+    # A path over the AF_UNIX limit is fitted by the daemon
+    # (paths.fit_socket_path) to the same short fallback every other caller
+    # computes; the readiness poll below follows the discovery file it
+    # publishes once bound (Plan 00628).
     local launch_fd launch_output="" launch_done=false
     exec {launch_fd}< <(export -fn _hooks_daemon_recovery_py
-        CLAUDE_HOOKS_SOCKET_PATH="$SOCKET_PATH" \
-            CLAUDE_HOOKS_PID_PATH="$PID_PATH" \
+        CLAUDE_HOOKS_SOCKET_PATH="$_HOOKS_DAEMON_REQUESTED_SOCKET_PATH" \
+            CLAUDE_HOOKS_PID_PATH="$_HOOKS_DAEMON_REQUESTED_PID_PATH" \
             CLAUDE_HOOKS_DAEMON_CALLER_ROOT="$PROJECT_PATH" \
             $PYTHON_CMD -m claude_code_hooks_daemon.daemon.cli \
             --project-root "$physical_root" start < /dev/null 2>&1)
@@ -1852,7 +2880,11 @@ start_daemon() {
     # launcher that has finished leaves DAEMON_STARTUP_TIMEOUT for its
     # daemon to answer, and never more than the budget.
     local deadline=$_HOOKS_DAEMON_START_DEADLINE settle_end=""
+    if [[ "$_HOOKS_DAEMON_NONBLOCKING_START" == "true" ]]; then
+        deadline=$_HOOKS_DAEMON_NONBLOCKING_DEADLINE
+    fi
     while ((SECONDS < deadline)); do
+        _hooks_daemon_follow_discovery
         if is_daemon_running && [[ -S "$SOCKET_PATH" ]]; then
             _hooks_daemon_end_launch
             return 0
@@ -1868,6 +2900,7 @@ start_daemon() {
     # Final retry: the daemon may have bound the socket on the very tick
     # the loop's `elapsed < TIMEOUT` check went false. One more probe
     # before declaring failure closes the boundary race.
+    _hooks_daemon_follow_discovery
     if is_daemon_running && [[ -S "$SOCKET_PATH" ]]; then
         _hooks_daemon_end_launch
         return 0
@@ -1876,7 +2909,14 @@ start_daemon() {
 
     # The launcher is still at work: the daemon is starting, and nothing is
     # known to be wrong. This hook answers now, before its timeout.
-    if [[ "$launch_done" == false ]]; then
+    #
+    # A non-blocking caller also counts a launcher that has finished while its
+    # daemon is alive and the settle time has not passed: that daemon is
+    # still coming up. A daemon that is not running by then has failed.
+    if [[ "$launch_done" == false ]] ||
+        { [[ "$_HOOKS_DAEMON_NONBLOCKING_START" == "true" ]] &&
+            { [[ -z "$settle_end" ]] || ((SECONDS < settle_end)); } &&
+            is_daemon_running; }; then
         _HOOKS_DAEMON_STARTING=true
         echo "HOOKS DAEMON: the daemon is still starting ${deadline}s into this hook, which answers now rather than run past its timeout" >&2
         return 1
@@ -1889,6 +2929,9 @@ start_daemon() {
     if [[ -n "$launch_output" ]]; then
         echo "Launcher output (may explain the failure):" >&2
         echo "$launch_output" >&2
+    fi
+    if [[ -n "$PYTHON_CMD" ]]; then
+        _venv_start_diagnosis "$(dirname "$(dirname "$PYTHON_CMD")")" >&2
     fi
     return 1
 }
@@ -1965,7 +3008,18 @@ _is_ci_enforced() {
 #   1 if daemon directory or venv Python is absent
 #
 _is_daemon_installed() {
-    [[ -d "$HOOKS_DAEMON_ROOT_DIR" ]] && [[ -f "$PYTHON_CMD" ]]
+    # "Venv Python present" is the clone's gate (scripts/lib/resolve_venv.sh),
+    # not a file test: a venv whose interpreter now runs another Python
+    # major.minor than its pyvenv.cfg records is not installed in any useful
+    # sense, and must reach the VENV_MISSING self-heal (Plan 00555).
+    [[ -d "$HOOKS_DAEMON_ROOT_DIR" ]] && [[ -n "$PYTHON_CMD" ]] || return 1
+    # PYTHON_CMD can be set without _resolve_python_cmd having sourced the
+    # library, so load the gate here when it is not yet defined.
+    if ! declare -F venv_python_usable > /dev/null; then
+        # shellcheck disable=SC1091  # path is computed at runtime
+        source "$HOOKS_DAEMON_ROOT_DIR/scripts/lib/resolve_venv.sh" 2> /dev/null || return 1
+    fi
+    venv_python_usable "$PYTHON_CMD"
 }
 
 #
@@ -2034,6 +3088,29 @@ _daemon_orphan_venv_present() {
     return 1
 }
 
+# The marker provision.sh holds (its pid) while it switches the clone to another
+# version: from stopping the old daemon until it starts the new one.
+_HOOKS_DAEMON_SWITCH_MARKER_NAME=".provision-switching"
+
+#
+# _daemon_switch_in_progress() - Is provision switching the clone right now?
+#
+# Plan 00477 Task 5.2. Between the stop and the start, the checkout and the venv
+# are mid-change, and a daemon started then would load a half-switched clone.
+# Asked only on the start path, so a running daemon pays nothing. A marker
+# whose process is gone (a sync that was killed) does not count.
+#
+# Returns:
+#   0 while the marker names a live process, 1 otherwise
+#
+_daemon_switch_in_progress() {
+    local marker="$HOOKS_DAEMON_ROOT_DIR/untracked/$_HOOKS_DAEMON_SWITCH_MARKER_NAME" holder=""
+    [[ -f "$marker" ]] || return 1
+    IFS= read -r holder < "$marker" || [[ -n "$holder" ]] || return 1
+    [[ "$holder" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$holder" 2> /dev/null
+}
+
 #
 # _clone_version() - Version of the INSTALLED (gitignored) daemon clone
 #
@@ -2075,13 +3152,48 @@ _clone_version() {
 # 00454 message stands. Sets the _HOOKS_DAEMON_BOOTSTRAP_* globals. Returns 0.
 #
 _venv_self_heal() {
+    _venv_driver_verb hook
+}
+
+#
+# _venv_build_running() - Is a venv build holding the build lock right now?
+#
+# Plan 00488 Task 3.5. Read-only (the driver's `probe` verb starts nothing).
+# For a venv that RESOLVES but cannot start the daemon: the first moments of a
+# build leave an interpreter that cannot import the package yet, and that must
+# read as "building", not as a broken venv. A clone too old to ship `probe`
+# answers with a usage error, which is "not known to be building".
+#
+# Sets the _HOOKS_DAEMON_BOOTSTRAP_* globals when it is. Returns 0 if a build
+# is running, 1 otherwise.
+#
+_venv_build_running() {
+    _venv_driver_verb probe
+    if [[ "$_HOOKS_DAEMON_BOOTSTRAP_STATE" == "running" ]]; then
+        return 0
+    fi
+    _HOOKS_DAEMON_BOOTSTRAP_STATE=""
+    return 1
+}
+
+#
+# _venv_driver_verb() - Run one verb of the clone's venv_bootstrap.sh, keep its answer.
+#
+# Args:
+#   $1 - the verb (hook or probe)
+#
+# Sets the _HOOKS_DAEMON_BOOTSTRAP_* globals from the driver's key=value
+# protocol. Returns 0.
+#
+_venv_driver_verb() {
+    local verb="$1"
     local driver="$HOOKS_DAEMON_ROOT_DIR/scripts/venv_bootstrap.sh"
     [[ -f "$driver" ]] || return 0
 
     # stdout is the driver's key=value protocol; its stderr is left on this
     # hook's stderr, where Claude Code's debug log keeps it.
     local output rc=0
-    output="$(bash "$driver" hook "$HOOKS_DAEMON_ROOT_DIR")" || rc=$?
+    output="$(bash "$driver" "$verb" "$HOOKS_DAEMON_ROOT_DIR")" || rc=$?
     if [[ "$rc" -ne 0 ]]; then
         _HOOKS_DAEMON_BOOTSTRAP_STATE="error"
         _HOOKS_DAEMON_BOOTSTRAP_DETAIL="$driver exited $rc (its output is on the hook's stderr)"
@@ -2406,24 +3518,42 @@ _passthrough_flag_path() {
 }
 
 #
-# _enter_passthrough_mode() - Override send_request_stdin to return empty JSON
+# _enter_passthrough_mode() - Make send_request_stdin answer with empty JSON
 #
 # When daemon is unavailable and ci_enabled is not set, hook events
 # silently pass through with no blocking and no context injection.
 #
 _enter_passthrough_mode() {
-    # shellcheck disable=SC2317
-    send_request_stdin() {
-        cat > /dev/null
-        # Status line ($2 == "status"): render the fallback text, not a raw JSON
-        # blob (Plan 00156 review finding 2). Other events: silent {} passthrough.
-        if [[ "${2:-}" == "status" ]]; then
-            echo '⚠️ NO STATUS DATA'
-        else
-            echo '{}'
-        fi
-    }
-    export -f send_request_stdin
+    # send_request_stdin answers from this exported mode before any transport.
+    export _HOOKS_DAEMON_PASSTHROUGH_MODE="silent"
+}
+
+#
+# _hooks_daemon_passthrough_response() - The canned answer for passthrough mode
+#
+# Drains stdin and prints the response for $1 (event name) / $2 (response mode)
+# according to _HOOKS_DAEMON_PASSTHROUGH_MODE ("silent" or "ci_advisory").
+#
+_hooks_daemon_passthrough_response() {
+    local event_name="${1:-Unknown}"
+    cat > /dev/null
+    # Status line ($2 == "status"): render the fallback text, not a raw JSON
+    # blob (Plan 00156 review finding 2).
+    if [[ "${2:-}" == "status" ]]; then
+        echo '⚠️ NO STATUS DATA'
+        return 0
+    fi
+    if [[ "$_HOOKS_DAEMON_PASSTHROUGH_MODE" == "silent" ]]; then
+        echo '{}'
+        return 0
+    fi
+    local ci_advisory="HOOKS DAEMON: Not installed in CI environment. Safety handlers are INACTIVE. All operations allowed without validation. This warning appears once."
+    if _hooks_daemon_event_takes_context "$event_name"; then
+        printf '{"hookSpecificOutput": {"hookEventName": "%s", "additionalContext": "%s"}}\n' \
+            "$event_name" "$ci_advisory"
+    else
+        printf '{"systemMessage": "%s"}\n' "$ci_advisory"
+    fi
 }
 
 #
@@ -2487,6 +3617,8 @@ ensure_daemon() {
     # Try to start daemon
     if start_daemon; then
         rm -f "$passthrough_flag" 2>/dev/null
+        # No stop-count reset here: a start that returns 0 has not served a
+        # request, so only the transport's parsed-response reset may end the run.
         return 0
     fi
 
@@ -2521,21 +3653,7 @@ ensure_daemon() {
         # Plan 00156: jq-free. The event name arrives as $1 (the wrapper passes
         # it); the hook_input payload on stdin is drained (this advisory is a
         # fixed template with no user-derived content).
-        # shellcheck disable=SC2317
-        send_request_stdin() {
-            local event_name="${1:-Unknown}"
-            cat > /dev/null
-            # Status line ($2 == "status"): render the fallback text, not a raw
-            # JSON blob (Plan 00156 review finding 2).
-            if [[ "${2:-}" == "status" ]]; then
-                echo '⚠️ NO STATUS DATA'
-                return 0
-            fi
-            printf '{"hookSpecificOutput": {"hookEventName": "%s", "additionalContext": "%s"}}\n' \
-                "$event_name" \
-                "HOOKS DAEMON: Not installed in CI environment. Safety handlers are INACTIVE. All operations allowed without validation. This warning appears once."
-        }
-        export -f send_request_stdin
+        export _HOOKS_DAEMON_PASSTHROUGH_MODE="ci_advisory"
         return 0
     fi
 
@@ -2575,8 +3693,13 @@ ensure_daemon() {
     # tries to heal itself (_venv_self_heal). A damaged clone or a lone
     # leftover venv never gets an automatic build, for the same reason it
     # never gets a version-pinned upgrade.
+    #
+    # Plan 00488 (GitHub #72): each state also names itself for the status
+    # line, whose forwarder prints _HOOKS_DAEMON_STATUS_DOWN_TEXT. Without
+    # this a normal, self-healing build would read as a generic failure.
     if _detect_stale_clone; then
         _HOOKS_DAEMON_VERSION_MISMATCH=true
+        _HOOKS_DAEMON_STATUS_DOWN_TEXT="$_HOOKS_DAEMON_STATUS_TEXT_VERSION_MISMATCH"
     elif ! _is_daemon_installed; then
         if _daemon_clone_present; then
             _HOOKS_DAEMON_VENV_MISSING=true
@@ -2586,15 +3709,78 @@ ensure_daemon() {
             if [[ -n "$_HOOKS_DAEMON_VENV_MISSING_VERSION" ]]; then
                 _venv_self_heal
             fi
+            case "$_HOOKS_DAEMON_BOOTSTRAP_STATE" in
+                started | running)
+                    _HOOKS_DAEMON_STATUS_DOWN_TEXT="$_HOOKS_DAEMON_STATUS_TEXT_VENV_BUILDING"
+                    ;;
+                *)
+                    _HOOKS_DAEMON_STATUS_DOWN_TEXT="$_HOOKS_DAEMON_STATUS_TEXT_VENV_MISSING"
+                    ;;
+            esac
         elif _daemon_orphan_venv_present; then
             _HOOKS_DAEMON_VENV_MISSING=true
             _HOOKS_DAEMON_VENV_MISSING_VERSION=""
+            _HOOKS_DAEMON_STATUS_DOWN_TEXT="$_HOOKS_DAEMON_STATUS_TEXT_VENV_MISSING"
         else
             _HOOKS_DAEMON_NOT_INSTALLED=true
             _detect_needs_provision
         fi
+    elif _daemon_clone_present && _venv_build_running; then
+        # Plan 00488 Task 3.5: a venv resolves, yet the daemon cannot start,
+        # and a build holds the lock. The build has made the interpreter but
+        # not yet installed the package, so this is the build window, not a
+        # broken venv: same state, same status text and same fail-open as the
+        # moments before the interpreter existed (RULING-3.2).
+        _HOOKS_DAEMON_VENV_MISSING=true
+        if ! _HOOKS_DAEMON_VENV_MISSING_VERSION="$(_clone_version)"; then
+            _HOOKS_DAEMON_VENV_MISSING_VERSION=""
+        fi
+        _HOOKS_DAEMON_STATUS_DOWN_TEXT="$_HOOKS_DAEMON_STATUS_TEXT_VENV_BUILDING"
     fi
     return 1
+}
+
+#
+# _hooks_daemon_resend_after_vanished_daemon() - Start a daemon and send a call
+# once more, when its first send found no daemon where this hook had just seen one.
+#
+# The window (Plan 00648 Task 3.1 review): a daemon that recycles itself, or is
+# stopped, removes its socket and PID file in one step. A hook that passed
+# ensure_daemon an instant before then connects to a path that is gone, and
+# before this resend that PreToolUse was denied for safety although nothing was
+# wrong. The daemon closes the window for every LATER caller (its paths go
+# before its drain, so ensure_daemon starts a successor); this closes it for the
+# one caller already past ensure_daemon. Nothing was sent, so no verdict can be
+# doubled.
+#
+# start_daemon, not ensure_daemon: ensure_daemon also enters CI passthrough
+# mode, which answers every call with an allow, so a failed start there would
+# fail OPEN. Here a failed start leaves the resend to meet the same failure and
+# deny. One resend only: the second send carries _HOOKS_DAEMON_CONNECT_RETRIED.
+#
+# Args:
+#   $1 - file holding the saved payload (removed here)
+#   $@ - the arguments send_request_stdin was called with
+_hooks_daemon_resend_after_vanished_daemon() {
+    local payload="$1"
+    shift
+    # The leaving daemon removes its socket and PID file in one step, so this
+    # wait is short: until the PID file no longer proves a daemon, or a
+    # successor has bound the socket.
+    local wait_until=$((SECONDS + 3))
+    while ((SECONDS < wait_until)); do
+        if [[ -S "$SOCKET_PATH" ]] || ! is_daemon_running; then
+            break
+        fi
+        sleep 0.1
+    done
+    if ! start_daemon; then
+        echo "HOOKS DAEMON: no daemon could be started after the connection failed; the call is judged on that failure" >&2
+    fi
+    local rv=0
+    _HOOKS_DAEMON_CONNECT_RETRIED=1 send_request_stdin "$@" < "$payload" || rv=$?
+    rm -f "$payload"
+    return "$rv"
 }
 
 #
@@ -2614,6 +3800,12 @@ ensure_daemon() {
 #   echo '{"key":"value"}' | send_request_stdin
 #
 send_request_stdin() {
+    # Passthrough mode (set by ensure_daemon / _enter_passthrough_mode) answers
+    # with a canned response instead of contacting the daemon.
+    if [[ -n "${_HOOKS_DAEMON_PASSTHROUGH_MODE:-}" ]]; then
+        _hooks_daemon_passthrough_response "$@"
+        return 0
+    fi
     # Plan 00156 (T2): jq-free transport. The event name arrives as $1; the raw
     # hook_input payload arrives on stdin. This inline python3 — already spawned
     # as the transport — wraps it into {"event": $1, "hook_input": <stdin>}
@@ -2644,6 +3836,18 @@ send_request_stdin() {
     # baked value — an operator's own override always wins.
     local events_dir_override="${4:-}"
 
+    # Plan 00512: how long this client waits for the daemon when
+    # CLAUDE_HOOKS_SOCKET_TIMEOUT is unset. The worktree events run git and
+    # report a path, so their chain deadline is longer than a guard's and this
+    # wait must outlast it. Mirrors Timeout.EVENT_CLIENT_WAIT in
+    # constants/timeout.py (pinned equal by tests/unit/constants/test_event_budgets.py).
+    local _event_socket_wait
+    case "$event_name" in
+        WorktreeCreate) _event_socket_wait=550;;
+        WorktreeRemove) _event_socket_wait=180;;
+        *) _event_socket_wait=30;;
+    esac
+
     # nc rung (rung 2): only for the plain passthrough shape (no response_mode
     # translation needed — "status"/"worktree" always go through the python3
     # rung's render_status/print_worktree, so that logic is never duplicated
@@ -2655,11 +3859,27 @@ send_request_stdin() {
     # replay is always safe).
     local _nc_replay_payload=""
     # A relay hand-off (Plan 00466 N126) already knows the daemon did not
-    # answer, so it goes straight to the python3 rung's judged deny.
-    if [[ -z "$_HOOKS_DAEMON_RELAY_FAILED" && -z "$response_mode" && -n "$event_sock_name" ]] \
+    # answer, so it goes straight to the python3 rung's judged deny. A relay
+    # the guard could not run (Plan 00529) also skips this rung: nc sends the
+    # raw hook input with no envelope, so it cannot carry relay_unused.
+    if [[ -z "$_HOOKS_DAEMON_RELAY_FAILED" && -z "$_HOOKS_DAEMON_RELAY_UNUSED" ]] \
+        && [[ -z "$response_mode" && -n "$event_sock_name" ]] \
         && [[ "${HOOKS_DAEMON_NC_UNIX_CAPABLE:-0}" == "1" ]] \
         && command -v nc > /dev/null; then
         local _nc_events_dir="${HOOKS_DAEMON_EVENTS_DIR:-${events_dir_override:-$_untracked_dir/events${_hostname_suffix}}}"
+        # Plan 00609: when the natural events dir does not exist the daemon
+        # bound in its AF_UNIX-overflow fallback root and published where, in
+        # a location file recording the untracked dir it was written for (a
+        # copied checkout must not trust another's).
+        if [[ -z "${HOOKS_DAEMON_EVENTS_DIR:-}" && -z "$events_dir_override" && ! -d "$_nc_events_dir" ]]; then
+            local _nc_loc="$_untracked_dir/events${_hostname_suffix}.location"
+            local _nc_loc_dir="" _nc_loc_events=""
+            if [[ -r "$_nc_loc" ]] \
+                && { IFS= read -r _nc_loc_dir && IFS= read -r _nc_loc_events; } < "$_nc_loc" \
+                && [[ "$_nc_loc_dir" == "$_untracked_dir" && -n "$_nc_loc_events" ]]; then
+                _nc_events_dir="$_nc_loc_events"
+            fi
+        fi
         local _nc_sock="$_nc_events_dir/${event_sock_name}.sock"
         if [[ -S "$_nc_sock" ]]; then
             local _nc_payload _nc_response _nc_stderr _nc_rc
@@ -2676,7 +3896,7 @@ send_request_stdin() {
             # observed as a ~30s hang on every nc-rung call (Plan 00290
             # Phase 6 measurement). With -N, -w's "final net reads" role
             # becomes the correct overall response-wait budget.
-            nc -U -N -w "${CLAUDE_HOOKS_SOCKET_TIMEOUT:-30}" "$_nc_sock" \
+            nc -U -N -w "${CLAUDE_HOOKS_SOCKET_TIMEOUT:-$_event_socket_wait}" "$_nc_sock" \
                 < "$_nc_payload" > "$_nc_response" 2> "$_nc_stderr" || _nc_rc=$?
             if [[ "$_nc_rc" -eq 0 && -s "$_nc_response" ]]; then
                 cat "$_nc_response"
@@ -2726,26 +3946,56 @@ import sys
 event_name = sys.argv[1] if len(sys.argv) > 1 else 'Unknown'
 response_mode = sys.argv[2] if len(sys.argv) > 2 else ''
 
-# Socket budget for the whole connect+send+recv exchange. Default 30s; operators
-# can raise it via CLAUDE_HOOKS_SOCKET_TIMEOUT (also lets tests drive the timeout
-# path fast). A non-numeric or non-positive value falls back to the default.
+# Events whose contract defines hookSpecificOutput.additionalContext: the shell
+# list _HOOKS_DAEMON_CONTEXT_EVENTS, expanded when this source is built.
+context_events = '$_HOOKS_DAEMON_CONTEXT_EVENTS'.split()
+
+# The status line's baseline while the daemon is starting (_HOOKS_DAEMON_STATUS_LOADING_TEXT).
+status_loading_text = '$_HOOKS_DAEMON_STATUS_LOADING_TEXT'
+
+# Socket budget for the whole connect+send+recv exchange. Default 30s, or the
+# event's own wait (_event_socket_wait, set above: the worktree events outlast a
+# guard's chain deadline); operators can raise it via CLAUDE_HOOKS_SOCKET_TIMEOUT
+# (also lets tests drive the timeout path fast). A non-numeric or non-positive
+# value falls back to the default.
 # Defined up-front (not inside the try) so emit_error_json can name it even when
 # a failure fires before the socket is opened (Plan 00177).
+DEFAULT_SOCKET_TIMEOUT = float('$_event_socket_wait')
+
 def _resolve_socket_timeout():
     raw = os.environ.get('CLAUDE_HOOKS_SOCKET_TIMEOUT', '').strip()
     if not raw:
-        return 30.0
+        return DEFAULT_SOCKET_TIMEOUT
     try:
         value = float(raw)
     except ValueError:
-        return 30.0
-    return value if value > 0 else 30.0
+        return DEFAULT_SOCKET_TIMEOUT
+    return value if value > 0 else DEFAULT_SOCKET_TIMEOUT
 
 SOCKET_TIMEOUT_SECONDS = _resolve_socket_timeout()
 
 # Timeout.CHAIN_DEADLINE_DEFAULT, which this stdlib-only client cannot import;
 # test_init_sh_pretooluse_fail_closed.py pins the two equal.
 _CHAIN_DEADLINE_DEFAULT_SECONDS = 20
+
+# core.chain.DISPATCH_SATURATED_REASON, which this stdlib-only client cannot
+# import either; test_init_sh_pretooluse_fail_closed.py pins the two equal.
+_DISPATCH_SATURATED_REASON = 'chain: not judged in time (dispatch pool saturated)'
+
+def _is_saturation_deny(text):
+    '''True when text is the daemon refusing a chain because its dispatch pool
+    is full (Plan 00533, issue #124). No guard judged the call: it is the same
+    no-verdict case as a transport failure, only worded as a well-formed deny,
+    so the recovery carve-out must apply to it too.'''
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    hso = data.get('hookSpecificOutput') if isinstance(data, dict) else None
+    if not isinstance(hso, dict) or hso.get('permissionDecision') != 'deny':
+        return False
+    reason = hso.get('permissionDecisionReason')
+    return isinstance(reason, str) and reason.startswith(_DISPATCH_SATURATED_REASON)
 
 def _socket_timeout_note():
     '''Name CLAUDE_HOOKS_SOCKET_TIMEOUT when it caused a timeout (Plan 00466 N24).
@@ -2782,6 +4032,29 @@ $_recovery_py
 project_path = sys.argv[3] if len(sys.argv) > 3 else ''
 daemon_root = sys.argv[5] if len(sys.argv) > 5 else ''
 
+
+def _last_build_note(root):
+    '''Name the last venv build and its log: one small file read, no subprocess.'''
+    fields = {}
+    # One record per view (keyed by the venv fingerprint, like the build log);
+    # the newest of any view is named.
+    untracked = os.path.join(root, 'untracked')
+    try:
+        records = [os.path.join(untracked, name) for name in os.listdir(untracked)
+                   if name.startswith('.venv-bootstrap-') and name.endswith('.result')]
+        with open(max(records, key=os.path.getmtime)) as handle:
+            for line in handle:
+                key, _, value = line.rstrip('\n').partition('=')
+                fields[key] = value
+    except (OSError, ValueError):
+        return ''
+    if not fields.get('result'):
+        return ''
+    return (' (last venv build: %s at %s; build log: %s)'
+            % (fields['result'], fields.get('finished_at', 'unknown time'),
+               fields.get('log', 'unknown')))
+
+
 # The recovery advice every daemon-side failure below ends with.
 _RESTART_ADVICE = _recovery_advice(project_path, daemon_root) + [
     'Then use the hooks-daemon skill to verify health (args=health).',
@@ -2792,6 +4065,8 @@ _RESTART_ADVICE = _recovery_advice(project_path, daemon_root) + [
 # Plan 00466 N126: what hooks-relay reported when it handed this call over
 # after its own exchange with the daemon failed; empty otherwise.
 relay_failure = sys.argv[4] if len(sys.argv) > 4 else ''
+# Plan 00529: the relay binary the guard could not run; empty otherwise.
+relay_unused = sys.argv[6] if len(sys.argv) > 6 else ''
 
 def _pretooluse_response_looks_valid(text):
     '''True when text parses as one of PreToolUse's two legitimate response
@@ -2917,6 +4192,18 @@ def emit_error_json(event_name, error_type, error_details):
             'be parsed as a judged verdict for this call.',
             '',
         ] + _RESTART_ADVICE
+    elif error_type == 'dispatch_saturated':
+        # Plan 00533: only the exact recovery command reaches here.
+        context_lines = [
+            'HOOKS DAEMON: dispatch pool saturated',
+            '',
+            f'Error: {error_type} - {error_details}',
+            '',
+            'The daemon was REACHED, but every dispatch slot was taken, so no',
+            'guard judged this call. Restarting the daemon empties the pool;',
+            'if this recurs, raise daemon.chain.max_inflight.',
+            '',
+        ] + _RESTART_ADVICE
     elif error_type in ('socket_not_found', 'connection_refused') \
             or (event_name == 'PreToolUse' and not daemon_reached):
         # Plan 00466 N24 review 3 MA4 (owner decision): connect() itself
@@ -2987,13 +4274,23 @@ def emit_error_json(event_name, error_type, error_details):
                 'reason': reason,
             }
         else:
-            reason = 'Hooks daemon not running - protection not active'
+            reason = ('Hooks daemon not running - protection not active'
+                      + _last_build_note(daemon_root))
             response = {
                 'decision': 'block',
                 'reason': reason,
             }
+            # Plan 00555 Task 2.6/2.8 S5: every class that blocks counts toward
+            # the bound (reached-but-broken included); invalid_hook_input and
+            # socket_timeout are handled above and never count.
+            allowed = _stop_bound(hook_input, event_name, error_type,
+                                  project_path, daemon_root)
+            if allowed is not None:
+                response = {'systemMessage': allowed}
     elif event_name == 'PreToolUse' \
-            and not _is_daemon_recovery_command(hook_input, project_path, daemon_root):
+            and not (_is_daemon_recovery_command(hook_input, project_path, daemon_root)
+                     or (not daemon_reached
+                         and _is_daemon_down_permitted(hook_input, project_path, daemon_root))):
         # Plan 00466 N24 review 4 R4-MA1: deny for EVERY PreToolUse transport
         # failure except the exact daemon-recovery command (review 3 MA4's
         # carve-out, checked via _is_daemon_recovery_command so this can
@@ -3043,14 +4340,19 @@ def emit_error_json(event_name, error_type, error_details):
         # Other events, and the one PreToolUse case that fails open: an
         # exact daemon-recovery command (Plan 00466 N24 review 3 MA4's
         # carve-out) on any of the error_types denied above.
-        # hookSpecificOutput with context -- the existing, documented
-        # fail-open shape.
-        response = {
-            'hookSpecificOutput': {
-                'hookEventName': event_name,
-                'additionalContext': context,
+        # hookSpecificOutput with context where the event's contract has it
+        # (the shell list, interpolated below); otherwise the universal
+        # systemMessage, because hookSpecificOutput on any other event
+        # invalidates the whole document.
+        if event_name in context_events:
+            response = {
+                'hookSpecificOutput': {
+                    'hookEventName': event_name,
+                    'additionalContext': context,
+                }
             }
-        }
+        else:
+            response = {'systemMessage': context}
     print(json.dumps(response))
 
 def fail(error_type, error_details):
@@ -3063,7 +4365,13 @@ def fail(error_type, error_details):
         # diagnostic on stderr — no silent error suppression (Plan 00156 review
         # finding 3). (The non-status path logs stderr inside emit_error_json.)
         print(f'HOOKS DAEMON ERROR [{error_type}]: {error_details}', file=sys.stderr)
-        print('⚠️ NO STATUS DATA')
+        # Plan 00495 Task 2.7: the daemon's process is alive (the wrapper
+        # gated on it) but its socket is not answering yet: it is still
+        # starting, which is not the same as having no status data.
+        if error_type in ('socket_not_found', 'connection_refused'):
+            print(status_loading_text)
+        else:
+            print('⚠️ NO STATUS DATA')
     elif response_mode == 'worktree':
         # WorktreeCreate stdout is parsed as a path; a transport failure has no
         # valid path to offer. Fail creation cleanly (non-zero) with the reason
@@ -3073,6 +4381,32 @@ def fail(error_type, error_details):
     else:
         emit_error_json(event_name, error_type, error_details)
     sys.exit(0)
+
+def request_resend_after_vanished_daemon():
+    '''Ask the shell to start a daemon and send this call once more.
+
+    Only for a connect() that found no daemon behind a path this hook saw live:
+    a daemon that is recycling (daemon.memory.rss_ceiling_mib) or stopping
+    removes its socket and PID file while a client is between its liveness
+    check and its connect. Nothing was sent, so no verdict can be doubled. The
+    payload is saved to a file (stdin is spent) and its path printed with
+    exit 75 for the shell to handle. The retry happens once (the shell marks
+    the resend), and a status or worktree call, or one a relay already failed,
+    never asks: every other failure still fails closed through fail().'''
+    if response_mode or relay_failure or os.environ.get('_HOOKS_DAEMON_CONNECT_RETRIED'):
+        return
+    saved = os.path.join(
+        os.environ.get('TMPDIR') or '/tmp',
+        'hooks-daemon-resend-%d-%s' % (os.getpid(), os.urandom(8).hex()),
+    )
+    try:
+        fd = os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8', errors='surrogateescape') as handle:
+            handle.write(raw)
+    except (OSError, UnicodeError):
+        return
+    print(saved)
+    sys.exit(75)
 
 def render_status(output):
     '''Replicate the old status-line jq -r fallback (.error / .text / no-data).'''
@@ -3159,11 +4493,30 @@ if isinstance(hook_input, dict):
             hook_input['hooks_daemon_hostname'] = _v
             break
 
+# Forward the session's teamchat signals (Plan 00631 Task 2.2) for the role
+# probe, which runs the kit's whoami with the session's runtime: the daemon
+# never inherits either. This environment is the one source for the pair
+# (review F7): a non-empty value replaces the payload's, an empty one removes
+# it, so a kit and a runtime are never taken from two different places.
+if isinstance(hook_input, dict):
+    for _name, _field in (('TEAMCHAT_RUNTIME', 'teamchat_runtime'),
+                          ('TEAMCHAT_KIT', 'teamchat_kit')):
+        _v = os.environ.get(_name, '').strip()
+        if _v:
+            hook_input[_field] = _v
+        else:
+            hook_input.pop(_field, None)
+
 # Wrap into the daemon request envelope; newline-terminated as the daemon
 # expects. The envelope is one level deeper than the input, so input that
 # only just parsed can still be too deep to encode.
+_envelope = {'event': event_name, 'hook_input': hook_input}
+# Plan 00529: the relay binary the guard could not run. The literal is pinned
+# equal to RequestEnvelopeField.RELAY_UNUSED by a test.
+if relay_unused:
+    _envelope['relay_unused'] = relay_unused
 try:
-    request = json.dumps({'event': event_name, 'hook_input': hook_input}) + '\n'
+    request = json.dumps(_envelope) + '\n'
 except Exception as exc:
     hook_input = None
     fail('invalid_hook_input',
@@ -3213,8 +4566,18 @@ try:
         fail('malformed_response',
             f'Daemon responded but the response was not a valid PreToolUse '
             f'decision (received {output[:200]!r})')
+    elif (event_name == 'PreToolUse' and _is_saturation_deny(output)
+            and _is_daemon_recovery_command(hook_input, project_path, daemon_root)):
+        # Plan 00533 (issue #124): a full pool denies every chain, the
+        # restart that would empty it included. Only the exact recovery
+        # command is let through, by the transport-failure carve-out.
+        fail('dispatch_saturated',
+            f'Daemon at {socket_path} refused to judge this call: its dispatch '
+            'pool is saturated.')
     else:
         print(output)
+        if not response_mode:
+            _reset_stop_bound(hook_input, daemon_root)
     sys.exit(0)
 
 except socket.timeout:
@@ -3223,11 +4586,13 @@ except socket.timeout:
         'The daemon was reached but a handler ran past the budget (it is alive).')
 
 except FileNotFoundError:
+    request_resend_after_vanished_daemon()
     fail('socket_not_found',
         f'Daemon socket not found at {socket_path}. '
         'Daemon may not be running or socket was deleted.')
 
 except ConnectionRefusedError:
+    request_resend_after_vanished_daemon()
     fail('connection_refused',
         f'Daemon refusing connections at {socket_path}. '
         'Daemon may be shutting down or in error state.')
@@ -3260,9 +4625,19 @@ except (BrokenPipeError, ConnectionResetError) as e:
 except Exception as e:
     fail(type(e).__name__, f'{type(e).__name__}: {e}')
 " "$event_name" "$response_mode" "${PROJECT_PATH:-}" "$_HOOKS_DAEMON_RELAY_FAILED" \
-        "${HOOKS_DAEMON_ROOT_DIR:-}" <&3; printf 'x%s' "$?")"
+        "${HOOKS_DAEMON_ROOT_DIR:-}" "$_HOOKS_DAEMON_RELAY_UNUSED" <&3; printf 'x%s' "$?")"
     _rv="${_hd_answer##*x}"
     _hd_answer="${_hd_answer%x*}"
+    # The transport found no daemon behind a path this hook saw live and saved
+    # the payload for one resend (see _hooks_daemon_resend_after_vanished_daemon).
+    if [[ "$_rv" -eq 75 ]]; then
+        exec 3<&-
+        if [[ -n "$_nc_replay_payload" ]]; then
+            rm -f "$_nc_replay_payload"
+        fi
+        _hooks_daemon_resend_after_vanished_daemon "${_hd_answer%$'\n'}" "$@"
+        return $?
+    fi
     # Every PreToolUse path above answers and exits 0, so a failure here is
     # python3 missing or crashing: no guard's verdict can be trusted, and
     # Claude Code runs a call whose hook wrote nothing (Plan 00466 round 3,
@@ -3364,9 +4739,12 @@ sys.exit(0)
 export -f emit_hook_error
 export -f _hooks_daemon_recovery_py
 export -f _hooks_daemon_stdin_is_recovery_command
+export -f _hooks_daemon_stdin_judge
 export -f _hooks_daemon_recovery_command
 export -f _hooks_daemon_static_deny
 export -f _hooks_daemon_stdin_is_provision_command
+export -f _hooks_daemon_event_takes_context
+export _HOOKS_DAEMON_CONTEXT_EVENTS
 export -f _hooks_daemon_emit_needs_provision
 export -f _detect_needs_provision
 export -f _config_daemon_key_raw
@@ -3392,5 +4770,7 @@ export -f _hooks_daemon_launch_settled
 export -f _hooks_daemon_end_launch
 export -f _hooks_daemon_is_down
 export -f ensure_daemon
+export -f _hooks_daemon_passthrough_response
+export -f _hooks_daemon_resend_after_vanished_daemon
 export -f send_request_stdin
 export -f forward_stop_event
